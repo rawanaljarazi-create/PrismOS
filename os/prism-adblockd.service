@@ -1,0 +1,13 @@
+[Unit]
+Description=PrismOS Non-Root System-Wide DNS AdBlock Sinkhole
+After=network.target
+Before=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/prism-adblockd -listen 127.0.0.1:53 -blocklist /etc/adblock/blocklist.txt -upstream 1.1.1.1:53,9.9.9.9:53 -stats 127.0.0.1:8053
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

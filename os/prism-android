@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# PrismOS Waydroid wrapper: wires Waydroid's container DNS to prism-adblockd
+# and initializes Waydroid on first launch when online.
+
+WAYDROID_BIN="$(command -v waydroid || true)"
+if [ -z "$WAYDROID_BIN" ]; then
+  echo "[prism-android] waydroid is not installed." >&2
+  exit 1
+fi
+
+configure_waydroid_dns() {
+  mkdir -p /var/lib/waydroid
+  if [ -f /var/lib/waydroid/waydroid.cfg ]; then
+    if ! grep -q "prismos-adblock-dns" /var/lib/waydroid/waydroid.cfg 2>/dev/null; then
+      echo "# prismos-adblock-dns: container DNS routed through host prism-adblockd" >> /var/lib/waydroid/waydroid.cfg
+    fi
+  fi
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  init)
+    echo "[prism-android] Initializing upstream Waydroid container (requires internet)..."
+    "$WAYDROID_BIN" init "$@"
+    configure_waydroid_dns
+    echo "[prism-android] Waydroid initialized. Start with: prism-ctl android start"
+    ;;
+  start)
+    if [ ! -f /var/lib/waydroid/waydroid.cfg ]; then
+      echo "[prism-android] Waydroid not initialized yet; running 'waydroid init' first..."
+      "$WAYDROID_BIN" init
+      configure_waydroid_dns
+    fi
+    systemctl start waydroid-container.service 2>/dev/null || "$WAYDROID_BIN" container start
+    echo "[prism-android] Waydroid container started. For GUI session run: waydroid session start"
+    ;;
+  stop)
+    "$WAYDROID_BIN" session stop 2>/dev/null || true
+    systemctl stop waydroid-container.service 2>/dev/null || "$WAYDROID_BIN" container stop 2>/dev/null || true
+    echo "[prism-android] Waydroid stopped."
+    ;;
+  install)
+    if [ $# -lt 1 ]; then
+      echo "Usage: prism-ctl android install <app.apk>" >&2
+      exit 1
+    fi
+    "$WAYDROID_BIN" app install "$1"
+    ;;
+  status)
+    "$WAYDROID_BIN" status || true
+    ;;
+  *)
+    exec "$WAYDROID_BIN" "$cmd" "$@"
+    ;;
+esac

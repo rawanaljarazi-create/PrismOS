@@ -2,26 +2,117 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rm -f apps/ohos/org.vesper.sysmonitor.hap dist/vesper-*
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/prism-init-amd64     ./cmd/vesper-init
+VERSION="0.2.0"
+ROOTFS_STAGE="/tmp/prismos-rootfs-stage"
+
+cleanup() {
+  sudo umount -lf "$ROOTFS_STAGE/dev/pts" 2>/dev/null || true
+  sudo umount -lf "$ROOTFS_STAGE/dev" 2>/dev/null || true
+  sudo umount -lf "$ROOTFS_STAGE/proc" 2>/dev/null || true
+  sudo umount -lf "$ROOTFS_STAGE/sys" 2>/dev/null || true
+  sudo rm -rf "$ROOTFS_STAGE"
+}
+trap cleanup EXIT
+
+echo "[1/6] Ensuring curated upstream blocklist..."
+if [ ! -f etc/adblock/blocklist.txt ] || [ "$(grep -vc '^#' etc/adblock/blocklist.txt)" -lt 1000 ]; then
+  ./tools/update-blocklist.sh
+fi
+mkdir -p dist
+
+echo "[2/6] Building static Go binaries (amd64 & arm64)..."
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/prism-adblockd-amd64 ./cmd/vesper-adblockd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/prism-init-arm64     ./cmd/vesper-init
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/prism-ctl-amd64      ./cmd/prism-ctl
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/prism-init-amd64     ./cmd/vesper-init
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/prism-adblockd-arm64 ./cmd/vesper-adblockd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/prism-ctl-arm64      ./cmd/prism-ctl
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/prism-init-arm64     ./cmd/vesper-init
 
-python3 tools/make_artifacts.py
-cp /workspace/vesper-next-qemu/vmlinuz iso/boot/vmlinuz
-chmod 644 iso/boot/vmlinuz
+echo "[3/6] Bootstrapping minimal Debian Trixie rootfs with Wine + live-boot..."
+sudo rm -rf "$ROOTFS_STAGE"
+sudo mmdebstrap   --variant=minbase   --aptopt='Apt::Install-Recommends "false"'   --include="systemd-sysv,dbus,linux-image-amd64,live-boot,initramfs-tools,iproute2,iputils-ping,ca-certificates,curl,dnsutils,sudo,nano,less,procps,kmod,gnupg,wine,wine64,lxc,python3,python3-dbus,python3-gi,gir1.2-glib-2.0,netbase"   trixie "$ROOTFS_STAGE" http://deb.debian.org/debian
 
-ROOTFS_STAGE="dist/rootfs-stage"
-rm -rf "$ROOTFS_STAGE"
-mkdir -p "$ROOTFS_STAGE"/{bin,etc/adblock,apps/ohos,installers/android,installers/ios}
-cp dist/prism-init-amd64 dist/prism-adblockd-amd64 dist/prism-init-arm64 dist/prism-adblockd-arm64 "$ROOTFS_STAGE/bin/"
-cp etc/adblock/blocklist.txt "$ROOTFS_STAGE/etc/adblock/"
-cp apps/ohos/org.prismos.sysmonitor.hap "$ROOTFS_STAGE/apps/ohos/"
-cp installers/android/vesper-android-setup.sh "$ROOTFS_STAGE/installers/android/prismos-android-setup.sh"
-cp installers/ios/VesperCompanionApp.swift "$ROOTFS_STAGE/installers/ios/PrismOSCompanionApp.swift"
-mksquashfs "$ROOTFS_STAGE" dist/prismos-0.1.0-rootfs.squashfs -noappend -comp gzip -quiet
+echo "[4/6] Installing upstream Waydroid and PrismOS services inside rootfs..."
+sudo curl -fsSL https://repo.waydro.id/waydroid.gpg -o "$ROOTFS_STAGE/usr/share/keyrings/waydroid.gpg"
+echo "deb [signed-by=/usr/share/keyrings/waydroid.gpg] https://repo.waydro.id/ trixie main" | sudo tee "$ROOTFS_STAGE/etc/apt/sources.list.d/waydroid.list" >/dev/null
 
-grub-mkrescue -o dist/prismos-0.1.0.iso iso -- -volid PRISMOS_0_1_0 2>&1 | tail -n 3
-(cd dist && sha256sum prismos-0.1.0.iso prismos-0.1.0-rootfs.squashfs prism-init-amd64 prism-init-arm64 prism-adblockd-amd64 prism-adblockd-arm64 > SHA256SUMS)
-ls -lh dist/prismos-0.1.0.iso dist/prismos-0.1.0-rootfs.squashfs
+sudo mount --bind /dev "$ROOTFS_STAGE/dev"
+sudo mount --bind /proc "$ROOTFS_STAGE/proc"
+sudo mount --bind /sys "$ROOTFS_STAGE/sys"
+
+sudo chroot "$ROOTFS_STAGE" /bin/bash -euo pipefail -c '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends waydroid
+  apt-get clean
+  rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+  echo "prismos" > /etc/hostname
+  printf "127.0.0.1 localhost
+127.0.1.1 prismos
+" > /etc/hosts
+  echo "root:prismos" | chpasswd
+'
+
+sudo umount -lf "$ROOTFS_STAGE/dev" "$ROOTFS_STAGE/proc" "$ROOTFS_STAGE/sys"
+
+# Install PrismOS binaries, blocklist, services, networking, and autologin
+sudo install -m 0755 dist/prism-adblockd-amd64 "$ROOTFS_STAGE/usr/local/bin/prism-adblockd"
+sudo install -m 0755 dist/prism-ctl-amd64      "$ROOTFS_STAGE/usr/local/bin/prism-ctl"
+sudo install -m 0755 os/prism-android          "$ROOTFS_STAGE/usr/local/bin/prism-android"
+sudo install -d "$ROOTFS_STAGE/etc/adblock" "$ROOTFS_STAGE/opt/prismos/apps/ohos"
+sudo install -m 0644 etc/adblock/blocklist.txt "$ROOTFS_STAGE/etc/adblock/blocklist.txt"
+sudo install -m 0644 apps/ohos/org.prismos.sysmonitor.hap "$ROOTFS_STAGE/opt/prismos/apps/ohos/org.prismos.sysmonitor.hap"
+sudo install -m 0644 os/prism-adblockd.service "$ROOTFS_STAGE/etc/systemd/system/prism-adblockd.service"
+sudo install -d "$ROOTFS_STAGE/etc/systemd/system/multi-user.target.wants"
+sudo ln -sf /etc/systemd/system/prism-adblockd.service "$ROOTFS_STAGE/etc/systemd/system/multi-user.target.wants/prism-adblockd.service"
+sudo install -d "$ROOTFS_STAGE/etc/systemd/network"
+sudo install -m 0644 os/20-wired.network "$ROOTFS_STAGE/etc/systemd/network/20-wired.network"
+sudo ln -sf /usr/lib/systemd/system/systemd-networkd.service "$ROOTFS_STAGE/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+
+# Route system DNS to prism-adblockd
+sudo rm -f "$ROOTFS_STAGE/etc/resolv.conf"
+printf "# PrismOS system-wide non-root DNS adblock
+nameserver 127.0.0.1
+" | sudo tee "$ROOTFS_STAGE/etc/resolv.conf" >/dev/null
+
+# Autologin on tty1 & serial ttyS0 for live ISO usability
+sudo install -d "$ROOTFS_STAGE/etc/systemd/system/getty@tty1.service.d" "$ROOTFS_STAGE/etc/systemd/system/serial-getty@ttyS0.service.d"
+printf "[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %%I $TERM
+" | sudo tee "$ROOTFS_STAGE/etc/systemd/system/getty@tty1.service.d/autologin.conf" >/dev/null
+printf "[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --keep-baud 115200,38400,9600 %%I $TERM
+" | sudo tee "$ROOTFS_STAGE/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" >/dev/null
+sudo install -m 0644 os/motd "$ROOTFS_STAGE/etc/motd"
+
+# Verify real binaries inside rootfs before packing
+echo "[4.5/6] Verifying installed runtimes inside rootfs..."
+sudo chroot "$ROOTFS_STAGE" /bin/bash -c '
+  echo "  wine     : $(wine --version)"
+  echo "  waydroid : $(waydroid --version)"
+  echo "  adblockd : $(ls -lh /usr/local/bin/prism-adblockd)"
+  echo "  blocklist: $(grep -vc "^#" /etc/adblock/blocklist.txt) domains"
+'
+
+echo "[5/6] Extracting kernel/initrd and building SquashFS..."
+mkdir -p iso/boot iso/live
+rm -f iso/boot/initramfs.cpio.gz iso/boot/vmlinuz iso/boot/initrd.img iso/live/filesystem.squashfs
+sudo cp "$ROOTFS_STAGE"/boot/vmlinuz-* iso/boot/vmlinuz
+sudo cp "$ROOTFS_STAGE"/boot/initrd.img-* iso/boot/initrd.img
+sudo chown "$(id -u):$(id -g)" iso/boot/vmlinuz iso/boot/initrd.img
+chmod 644 iso/boot/vmlinuz iso/boot/initrd.img
+sudo rm -rf "$ROOTFS_STAGE"/boot/*
+
+sudo mksquashfs "$ROOTFS_STAGE" "dist/prismos-${VERSION}-rootfs.squashfs" -noappend -comp zstd -Xcompression-level 15 -quiet
+sudo chown "$(id -u):$(id -g)" "dist/prismos-${VERSION}-rootfs.squashfs"
+
+echo "[6/6] Building hybrid BIOS+UEFI ISO..."
+cp "dist/prismos-${VERSION}-rootfs.squashfs" iso/live/filesystem.squashfs
+grub-mkrescue -o "dist/prismos-${VERSION}-hybrid.iso" iso -- -volid PRISMOS_0_2_0 2>&1 | tail -n 5
+rm -f iso/live/filesystem.squashfs
+
+(cd dist && sha256sum   "prismos-${VERSION}-hybrid.iso"   "prismos-${VERSION}-rootfs.squashfs"   prism-adblockd-amd64 prism-adblockd-arm64   prism-ctl-amd64 prism-ctl-arm64   prism-init-amd64 prism-init-arm64 > SHA256SUMS)
+
+ls -lh "dist/prismos-${VERSION}-hybrid.iso" "dist/prismos-${VERSION}-rootfs.squashfs"

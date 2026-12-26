@@ -3,3 +3,6 @@ dist/rootfs-stage/
 qa-verify/**/OVMF_VARS.fd
 *.apk
 *.ipa
+iso/boot/vmlinuz
+iso/boot/initrd.img
+iso/live/

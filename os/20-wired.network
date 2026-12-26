@@ -1,0 +1,12 @@
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+DNS=127.0.0.1
+
+[DHCPv4]
+UseDNS=false
+
+[DHCPv6]
+UseDNS=false

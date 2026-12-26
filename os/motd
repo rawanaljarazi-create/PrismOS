@@ -1,0 +1,17 @@
+
+============================================================
+  PrismOS v0.2.0 (Debian Trixie Linux + Real Runtimes)
+============================================================
+  - System-wide AdBlock : prism-adblockd (127.0.0.1:53 -> 1.1.1.1/9.9.9.9)
+  - PC Runtime          : Wine 10.0 (prism-ctl pc <app.exe>)
+  - Android Runtime     : Waydroid  (prism-ctl android init|start|status)
+  - OpenHarmony (.hap)  : Inspector (prism-ctl ohos inspect <file.hap>)
+  - iOS Guide           : prism-ctl idroid-guide
+
+  Try:
+    prism-ctl adblock status
+    prism-ctl adblock test doubleclick.net
+    prism-ctl adblock test cloudflare.com
+    wine --version
+    waydroid --version
+============================================================
