@@ -1,0 +1,49 @@
+{
+  "product": "PrismOS",
+  "version": "0.1.0",
+  "channel": "alpha",
+  "architectures": [
+    "amd64",
+    "arm64"
+  ],
+  "built_at": "2026-12-26T15:01:28.479222+00:00",
+  "signing_algorithm": "Ed25519",
+  "signing_key_fingerprint": "SHA256:6792e84060970558",
+  "artifacts": [
+    {
+      "name": "prismos-0.1.0-hybrid.iso",
+      "size_bytes": 31729664,
+      "sha256": "ad2ee6c249a6358ab96ca86abeddb847b6ddb9666c7c9e658a3e14cbe1fe36ca"
+    },
+    {
+      "name": "prismos-0.1.0-rootfs.squashfs",
+      "size_bytes": 4816896,
+      "sha256": "b62a494a53b8394ccb0ef582ce52926ea7f58a36f8bd82bfca8d22bae2f57f1f"
+    },
+    {
+      "name": "prismos-0.1.0-ota.tar.gz",
+      "size_bytes": 4813255,
+      "sha256": "13e61eadded6e5156fa68f2f832a2ee5082058c16325346f93aded8af045bfd9"
+    },
+    {
+      "name": "prism-init-0.1.0-amd64",
+      "size_bytes": 3563680,
+      "sha256": "f476a9437f7b7124a744ffbc5b1a382e195b9397aeda31afc8e212d8b650bdf5"
+    },
+    {
+      "name": "prism-init-0.1.0-arm64",
+      "size_bytes": 3473568,
+      "sha256": "3396fe077a0d3bca0184172bd58d780850a80b89c64d921e857d053aa0a7b15c"
+    },
+    {
+      "name": "prism-adblockd-0.1.0-amd64",
+      "size_bytes": 2236576,
+      "sha256": "9b8451d2017ade3c7d4c8ec207f8c118441d06fd4b92d276b1abac5de213cad0"
+    },
+    {
+      "name": "prism-adblockd-0.1.0-arm64",
+      "size_bytes": 2162848,
+      "sha256": "b9677fb30673f4e4b2bb868e9dee5ba0d167ecb1b013fa2cce6712f158e152ca"
+    }
+  ]
+}

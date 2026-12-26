@@ -1,0 +1,5 @@
+release-keys/*.key
+dist/rootfs-stage/
+qa-verify/**/OVMF_VARS.fd
+*.apk
+*.ipa

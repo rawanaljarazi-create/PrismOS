@@ -1,0 +1,62 @@
+name: Build PrismOS Android APK & iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "prismos-v*"
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build arm64 PrismOS binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o android-app/app/src/main/jniLibs/arm64-v8a/libprism_adblockd.so ./cmd/vesper-adblockd
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o android-app/app/src/main/jniLibs/arm64-v8a/libprism_init.so ./cmd/vesper-init
+      - name: Build Debug & Signed Release APK
+        working-directory: android-app
+        run: |
+          gradle assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../PrismOS-0.1.0-arm64.apk
+          sha256sum ../PrismOS-0.1.0-arm64.apk > ../PrismOS-0.1.0-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-android-apk
+          path: |
+            PrismOS-0.1.0-arm64.apk
+            PrismOS-0.1.0-arm64.apk.sha256
+
+  build-ios-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project & build unsigned .ipa (for AltStore/SideStore/StikJIT)
+        working-directory: ios-app
+        run: |
+          xcodegen generate
+          xcodebuild -project PrismOS.xcodeproj -scheme PrismOS -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/PrismOS.app Payload/
+          zip -r ../PrismOS-0.1.0-unsigned.ipa Payload
+          sha256sum ../PrismOS-0.1.0-unsigned.ipa > ../PrismOS-0.1.0-unsigned.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-ios-ipa
+          path: |
+            PrismOS-0.1.0-unsigned.ipa
+            PrismOS-0.1.0-unsigned.ipa.sha256

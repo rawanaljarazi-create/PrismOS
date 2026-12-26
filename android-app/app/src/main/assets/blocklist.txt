@@ -1,0 +1,32 @@
+# PrismOS OS-Level Ad & Telemetry Blocklist (No Device Root Required)
+# Covers Android ad SDKs, iOS/Apple ad networks, OpenHarmony telemetry, and PC trackers
+doubleclick.net
+googleadservices.com
+googlesyndication.com
+adservice.google.com
+pagead2.googlesyndication.com
+app-measurement.com
+ads.apple.com
+iadsdk.apple.com
+api-adservices.apple.com
+metrics.icloud.com
+advertising.apple.com
+hianalytics.hicloud.com
+metrics.data.hicloud.com
+adx.ads.oppomobile.com
+ads.unity3d.com
+unityads.unity3d.com
+applovin.com
+d.applovin.com
+vungle.com
+ads.vungle.com
+ironsrc.com
+supersonicads.com
+mopub.com
+adcolony.com
+chartboost.com
+flurry.com
+graph.facebook.com
+an.facebook.com
+telemetry.microsoft.com
+vortex.data.microsoft.com

@@ -1,0 +1,108 @@
+name: PrismOS — Build ISO, iOS IPA, Android APK & Publish Release
+
+on:
+  push:
+    tags:
+      - 'prismos-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        default: '0.1.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-iso-and-ota:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Install ISO, SquashFS & signing toolchain
+        run: sudo apt-get update && sudo apt-get install -y xorriso squashfs-tools grub-pc-bin grub-efi-amd64-bin mtools openssl
+      - name: Build PrismOS binaries, SquashFS & hybrid ISO
+        run: ./build.sh
+      - name: Package, sign (Ed25519) & verify PrismOS release bundle
+        env:
+          PRISMOS_ED25519_KEY: ${{ secrets.PRISMOS_ED25519_KEY }}
+        run: |
+          VER="${{ inputs.version || github.ref_name }}"
+          VER="${VER#prismos-v}"
+          if [ -n "${PRISMOS_ED25519_KEY:-}" ]; then
+            mkdir -p release-keys
+            printf '%s\n' "$PRISMOS_ED25519_KEY" > release-keys/prismos-release.key
+            chmod 600 release-keys/prismos-release.key
+            openssl pkey -in release-keys/prismos-release.key -pubout -out release-keys/prismos-release.pub
+          fi
+          ./release.sh "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-iso-bundle
+          path: releases/prismos-*/*
+
+  build-ios-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project & build unsigned sideloadable IPA
+        working-directory: installers/ios/PrismOSCompanion
+        run: |
+          xcodegen generate
+          xcodebuild -project PrismOSCompanion.xcodeproj -scheme PrismOSCompanion \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PrismOSCompanion.app Payload/
+          zip -qr PrismOS-0.1.0-unsigned.ipa Payload
+          sha256sum PrismOS-0.1.0-unsigned.ipa > PrismOS-0.1.0-unsigned.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-ios-ipa
+          path: |
+            installers/ios/PrismOSCompanion/PrismOS-0.1.0-unsigned.ipa
+            installers/ios/PrismOSCompanion/PrismOS-0.1.0-unsigned.ipa.sha256
+
+  build-android-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build Android wrapper APK (bundles arm64 binaries & .hap)
+        working-directory: installers/android/PrismOSApp
+        run: |
+          gradle assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk PrismOS-0.1.0-arm64.apk
+          sha256sum PrismOS-0.1.0-arm64.apk > PrismOS-0.1.0-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-android-apk
+          path: |
+            installers/android/PrismOSApp/PrismOS-0.1.0-arm64.apk
+            installers/android/PrismOSApp/PrismOS-0.1.0-arm64.apk.sha256
+
+  publish-release:
+    needs: [build-iso-and-ota, build-ios-ipa, build-android-apk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-out
+          merge-multiple: true
+      - name: Publish GitHub Release (ISO + OTA + iOS IPA + Android APK)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-out/*
+          generate_release_notes: true
