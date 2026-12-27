@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.2/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.1.2"
+VERSION="0.1.3"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.2/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -366,7 +366,23 @@ prepare_guest_ids() {
   esac
   _cur="$(guest_uid_of "$_rf" "$_user")"
   [ -n "$_cur" ] || return 0
-  [ "$_cur" = "$_old" ] || return 0
+  if [ "$_cur" != "$_old" ]; then
+    # Already remapped. If the home directory belongs to a different high uid,
+    # a previous remap changed the account but not the files. Fix that.
+    _home="$(awk -F: -v u="$_user" '$1 == u { print $6; exit }' "${_rf}/etc/passwd")"
+    if [ -n "$_home" ] && [ -d "${_rf}${_home}" ]; then
+      _owner="$(stat -c %u "${_rf}${_home}" 2>/dev/null || echo "$_cur")"
+      if [ "$_owner" != "$_cur" ] && [ "$_owner" != "0" ]; then
+        info "${_d} home is owned by uid ${_owner}, but ${_user} is uid ${_cur}; fixing ownership..."
+        chown_tree_id "$_rf" "$_owner" "$_cur" u
+        _gowner="$(stat -c %g "${_rf}${_home}" 2>/dev/null || echo "$_cur")"
+        if [ "$_gowner" != "$_cur" ] && [ "$_gowner" != "0" ]; then
+          chown_tree_id "$_rf" "$_gowner" "$_cur" g
+        fi
+      fi
+    fi
+    return 0
+  fi
   if [ "$_d" = "nura" ] && [ -r /data/system/packages.list ] && ! android_uid_taken "$_old"; then
     info "Nura uid ${_old} is not used by an Android app; keeping it."
     return 0
@@ -840,6 +856,113 @@ restore_oneui() {
   echo "[RESTORE] One UI restore sequence complete."
 }
 
+mounts_are_private() {
+  # Private mounts have no shared:/master: tag on the root mount.
+  awk '$5 == "/" { for (i = 7; i <= NF; i++) if ($i ~ /^(shared|master):/) f = 1 } END { exit f }' /proc/self/mountinfo 2>/dev/null
+}
+
+make_mounts_private() {
+  local _m
+  for _m in /system/bin/mount /bin/mount; do
+    [ -x "$_m" ] || continue
+    "$_m" --make-rprivate / >/dev/null 2>&1 || true
+    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} --make-rprivate /)."; return 0; }
+    # Android toybox rejects '/' as a mount point unless a source is given.
+    "$_m" -o rprivate none / >/dev/null 2>&1 || true
+    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} -o rprivate none /)."; return 0; }
+    "$_m" -o rprivate / >/dev/null 2>&1 || true
+    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} -o rprivate /)."; return 0; }
+  done
+  if command -v busybox >/dev/null 2>&1; then
+    busybox mount -o rprivate / >/dev/null 2>&1 || true
+    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (busybox)."; return 0; }
+  fi
+  echo "[RUNTIME] Could not mark mounts private; guest /dev is a separate tmpfs so nothing is mounted onto Android's /dev."
+  return 1
+}
+
+bind_dev_node() {
+  # $1 rootfs, $2 node name. Bind the host device into the guest tmpfs /dev.
+  local _rf="$1" _n="$2"
+  [ -e "/dev/${_n}" ] || return 0
+  if [ -d "/dev/${_n}" ]; then
+    return 0
+  fi
+  [ -n "$_rf" ] && rm -rf "${_rf:?}/dev/${_n}"
+  : > "${_rf}/dev/${_n}"
+  mount --bind "/dev/${_n}" "${_rf}/dev/${_n}" 2>/dev/null || echo "[DEV] Could not bind /dev/${_n}"
+}
+
+setup_guest_dev() {
+  # Give the guest its own tmpfs /dev. Binding Android's /dev hid /dev/shm
+  # (Android has none), and wlroots needs shm for keymaps.
+  local _rf="$1" _n
+  mkdir -p "${_rf}/dev"
+  if ! mount -t tmpfs -o mode=755,nosuid tmpfs "${_rf}/dev"; then
+    echo "[DEV] tmpfs on guest /dev failed; falling back to bind of /dev plus shm after it."
+    mount --bind /dev "${_rf}/dev"
+    mkdir -p "${_rf}/dev/shm" "${_rf}/dev/pts"
+    mount -t tmpfs -o mode=1777 tmpfs "${_rf}/dev/shm" 2>/dev/null || chmod 1777 "${_rf}/dev/shm"
+    mount --bind /dev/pts "${_rf}/dev/pts" 2>/dev/null || true
+    return 0
+  fi
+  mkdir -p "${_rf}/dev/pts" "${_rf}/dev/shm"
+  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem; do
+    bind_dev_node "$_rf" "$_n"
+  done
+  ln -sf /proc/self/fd "${_rf}/dev/fd"
+  ln -sf /proc/self/fd/0 "${_rf}/dev/stdin"
+  ln -sf /proc/self/fd/1 "${_rf}/dev/stdout"
+  ln -sf /proc/self/fd/2 "${_rf}/dev/stderr"
+  if [ -e /dev/ptmx ] && [ ! -e "${_rf}/dev/ptmx" ]; then
+    ln -sf pts/ptmx "${_rf}/dev/ptmx"
+  fi
+  mount -t devpts -o mode=0620,ptmxmode=0666,newinstance devpts "${_rf}/dev/pts" 2>/dev/null \
+    || mount -t devpts -o mode=0620 devpts "${_rf}/dev/pts" 2>/dev/null \
+    || mount --bind /dev/pts "${_rf}/dev/pts" 2>/dev/null \
+    || echo "[DEV] Could not mount devpts"
+  if [ -e "${_rf}/dev/pts/ptmx" ] && [ ! -c "${_rf}/dev/ptmx" ]; then
+    rm -f "${_rf}/dev/ptmx"
+    ln -sf pts/ptmx "${_rf}/dev/ptmx"
+  fi
+  mount -t tmpfs -o mode=1777 tmpfs "${_rf}/dev/shm" || echo "[DEV] Could not mount guest /dev/shm"
+  chmod 1777 "${_rf}/dev/shm" 2>/dev/null || true
+  ls -l "${_rf}/dev" "${_rf}/dev/shm" 2>&1 | sed 's/^/[DEV] /' || true
+}
+
+prepare_guest_dbus() {
+  local _rf="$1"
+  mkdir -p "${_rf}/run/dbus" "${_rf}/var/lib/dbus"
+  rm -f "${_rf}/run/dbus/pid" "${_rf}/run/dbus/dbus.pid" "${_rf}/run/dbus/system_bus_socket"
+  chown 0:0 "${_rf}/run/dbus" 2>/dev/null || true
+  chmod 755 "${_rf}/run/dbus" 2>/dev/null || true
+  if [ ! -s "${_rf}/etc/machine-id" ]; then
+    if [ -s "${_rf}/var/lib/dbus/machine-id" ]; then
+      cp "${_rf}/var/lib/dbus/machine-id" "${_rf}/etc/machine-id"
+    else
+      tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32 > "${_rf}/etc/machine-id" || true
+      echo >> "${_rf}/etc/machine-id"
+      cp "${_rf}/etc/machine-id" "${_rf}/var/lib/dbus/machine-id" 2>/dev/null || true
+    fi
+  fi
+  if ! grep -q '^messagebus:' "${_rf}/etc/passwd" 2>/dev/null; then
+    echo "[DBUS] guest has no messagebus user; system bus may fail"
+  fi
+}
+
+daemon_cleanup() {
+  echo "[RESTORE] Switch process exiting; cleaning up."
+  if [ -n "${DAEMON_WATCH_PID:-}" ]; then kill "$DAEMON_WATCH_PID" 2>/dev/null || true; fi
+  if [ -n "${DAEMON_SYNC_PID:-}" ]; then kill "$DAEMON_SYNC_PID" 2>/dev/null || true; fi
+  if [ "${DAEMON_ACTIVE:-0}" = "1" ]; then
+    restore_oneui
+  fi
+  append_zygone_log
+  if [ -n "${DAEMON_LOG_FILE:-}" ]; then
+    sync_log_to_sdcard "$DAEMON_LOG_FILE"
+  fi
+}
+
 daemon_switch() {
   local _distro _log_file _rootfs _guser _runtime _display _guid _watch_pid _ghome _rc
   _distro="$1"
@@ -855,6 +978,17 @@ daemon_switch() {
     prismos) _guser="$PRISM_USER" ;;
     *)       echo "[ERR] Unknown distro: $_distro"; exit 1 ;;
   esac
+
+  # Enter a private mount namespace before mounting anything, and before
+  # writing diagnostics so the log is not written twice.
+  if [ "${ONEUI_PRIVATE_NS:-0}" != "1" ] && command -v unshare >/dev/null 2>&1 && unshare -m true >/dev/null 2>&1; then
+    echo "[RUNTIME] Re-executing inside a private mount namespace."
+    export ONEUI_PRIVATE_NS=1
+    exec unshare -m "$SELF_BIN" _daemon-switch "$_distro" "$_log_file"
+  fi
+  if [ "${ONEUI_PRIVATE_NS:-0}" = "1" ]; then
+    make_mounts_private
+  fi
 
   _runtime="$(detect_runtime)"
   _display="$(detect_display_backend)"
@@ -876,26 +1010,14 @@ daemon_switch() {
     exit 1
   fi
 
-  # Enter a private mount namespace before mounting anything.
-  if [ "${ONEUI_PRIVATE_NS:-0}" != "1" ] && command -v unshare >/dev/null 2>&1 && unshare -m true >/dev/null 2>&1; then
-    echo "[RUNTIME] Re-executing inside a private mount namespace."
-    export ONEUI_PRIVATE_NS=1
-    exec unshare -m "$SELF_BIN" _daemon-switch "$_distro" "$_log_file"
-  fi
-  if [ "${ONEUI_PRIVATE_NS:-0}" = "1" ]; then
-    mount --make-rprivate / 2>/dev/null || mount -o rprivate / 2>/dev/null || echo "[RUNTIME] Could not mark mounts private; will verify unmounts explicitly."
-  fi
-
   echo "$_distro" > "${STATE_DIR}/active"
   rm -f "${STATE_DIR}/return-requested" "${_rootfs}/run/oneui-switcher-return"
 
-  _watch_pid=""
-  trap '
-    [ -n "$_watch_pid" ] && kill "$_watch_pid" 2>/dev/null
-    restore_oneui
-    append_zygone_log
-    sync_log_to_sdcard "$_log_file"
-  ' EXIT
+  DAEMON_WATCH_PID=""
+  DAEMON_SYNC_PID=""
+  DAEMON_LOG_FILE="$_log_file"
+  DAEMON_ACTIVE=1
+  trap 'daemon_cleanup' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
@@ -922,15 +1044,22 @@ daemon_switch() {
   chmod 666 "${ZYGONE_GUEST}/wayland-0" 2>/dev/null || true
   echo "[DISPLAY] Zygone takeover accepted; socket at ${ZYGONE_GUEST}/wayland-0"
 
-  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" "${_rootfs}/dev/pts" \
-           "${_rootfs}/dev/shm" "${_rootfs}/run/dbus" "${_rootfs}/run/zygone" \
+  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" \
+           "${_rootfs}/run/dbus" "${_rootfs}/run/zygone" \
            "${_rootfs}/run/user/${_guid}" "${_rootfs}/tmp"
   mount --bind /proc "${_rootfs}/proc" 2>/dev/null || mount -t proc proc "${_rootfs}/proc"
   mount --bind /sys "${_rootfs}/sys" 2>/dev/null || mount -t sysfs sysfs "${_rootfs}/sys"
-  mount --bind /dev "${_rootfs}/dev"
-  mount --bind /dev/pts "${_rootfs}/dev/pts" 2>/dev/null || true
-  mount -t tmpfs -o mode=1777 tmpfs "${_rootfs}/dev/shm" 2>/dev/null || chmod 1777 "${_rootfs}/dev/shm"
+  setup_guest_dev "$_rootfs"
+  prepare_guest_dbus "$_rootfs"
   chmod 1777 "${_rootfs}/tmp"
+  mkdir -p "${_rootfs}/etc/phosh"
+  cat > "${_rootfs}/etc/phosh/oneui-phoc.ini" <<'EOF'
+[core]
+xwayland=false
+
+[output:WL-1]
+scale = 3
+EOF
   chown "${_guid}:${_guid}" "${_rootfs}/run/user/${_guid}"
   chmod 700 "${_rootfs}/run/user/${_guid}"
   if [ -d "$ZYGONE_GUEST" ]; then
@@ -964,7 +1093,12 @@ export GSK_RENDERER=cairo
 export GDK_BACKEND=wayland,x11
 export QT_QPA_PLATFORM=wayland
 export MOZ_ENABLE_WAYLAND=1
+export GIO_USE_VFS=local
+export GVFS_DISABLE_FUSE=1
 unset LD_LIBRARY_PATH LD_PRELOAD
+if [ -f /etc/phosh/oneui-phoc.ini ]; then
+  exec /usr/bin/dbus-run-session -- /usr/bin/phoc -C /etc/phosh/oneui-phoc.ini -E "/usr/libexec/phosh --unlocked"
+fi
 exec /usr/bin/dbus-run-session -- /usr/bin/phoc -E "/usr/libexec/phosh --unlocked"
 EOF
   chmod 755 "${_rootfs}/tmp/oneui-guest-launch.sh"
@@ -973,17 +1107,26 @@ EOF
   sync_log_to_sdcard "$_log_file"
 
   watch_android_return "$_rootfs" &
-  _watch_pid=$!
+  DAEMON_WATCH_PID=$!
+  (
+    while sleep 5; do
+      sync_log_to_sdcard "$DAEMON_LOG_FILE"
+    done
+  ) &
+  DAEMON_SYNC_PID=$!
 
   # Guest gets a Linux PATH and HOME. Android's PATH would hide dbus-daemon and su.
   # shellcheck disable=SC2016
   chroot "$_rootfs" /usr/bin/env -i \
     PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
-    /bin/sh -c '/usr/bin/dbus-daemon --system --fork >/dev/null 2>&1 || true; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+    /bin/sh -c 'echo [DBUS] starting system bus; /usr/bin/dbus-daemon --system --fork || echo [DBUS] system bus failed; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
   _rc=$?
 
   echo "[GUEST] Phosh session exited with code ${_rc} at $(date -Iseconds 2>/dev/null || date)"
   sync_log_to_sdcard "$_log_file"
+  # Restore here as well as in the EXIT trap. mksh runs the EXIT trap after
+  # this function returns, and restore_oneui only acts once.
+  daemon_cleanup
 }
 cmd_switch() {
   local _distro _display _oldpid _ts _log_file _log_out

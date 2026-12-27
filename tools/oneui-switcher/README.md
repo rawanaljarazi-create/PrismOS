@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.1.2 (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.1.3 (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.2/oneui-switcher.sh | su -c sh
+curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -57,7 +57,7 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 - During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
 
-## 0.1.2 fixes
+## 0.1.3 fixes
 
 - Function variables are `local`, so installing a distro no longer extracts the Zygone zip into `rootfs/storage/emulated/0/Download/oneui-switcher-logs`.
 - On the next run, a valid PrismOS or Nura tree left in that stray directory is moved into `rootfs/prismos` or `rootfs/nura` and finished (uid remap and helpers). An incomplete stray directory is removed without following mounts.
