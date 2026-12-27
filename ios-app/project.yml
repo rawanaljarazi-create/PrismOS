@@ -2,20 +2,57 @@ name: PrismOS
 options:
   bundleIdPrefix: org.prismos
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: false
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: false
+    ENABLE_BITCODE: false
+    GENERATE_INFOPLIST_FILE: false
+    CLANG_C_LANGUAGE_STANDARD: c11
+
 targets:
   PrismOS:
     type: application
     platform: iOS
+    deploymentTarget: "17.0"
     sources:
-      - Sources
+      - path: Sources
+      - path: Core
+        optional: true
+        excludes:
+          - "**/tests/**"
+          - "**/*.md"
+      - path: Resources/PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.prismos.companion
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/PrismOS.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/JIT/PrismJIT-Bridging-Header.h
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "PRISM_HAVE_MIR=1"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/JIT"
+          - "$(SRCROOT)/Core"
+          - "$(SRCROOT)/Core/include"
+          - "$(SRCROOT)/Vendor/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor/lib"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lmir"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
+        DEAD_CODE_STRIPPING: true

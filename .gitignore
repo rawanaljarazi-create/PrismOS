@@ -6,3 +6,4 @@ qa-verify/**/OVMF_VARS.fd
 iso/boot/vmlinuz
 iso/boot/initrd.img
 iso/live/
+ios-app/Vendor/

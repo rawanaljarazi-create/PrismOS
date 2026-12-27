@@ -1,0 +1,91 @@
+name: Build PrismOS iOS JIT IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      entitlements_profile:
+        description: "Entitlements profile (free-7day or paid-dev)"
+        required: false
+        default: "free-7day"
+        type: choice
+        options:
+          - free-7day
+          - paid-dev
+  push:
+    branches:
+      - feat/ios-jit-app
+      - main
+    paths:
+      - "ios-app/**"
+      - ".github/workflows/prismos-ios-ipa.yml"
+    tags:
+      - "prismos-v*"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify iOS build config & manifests
+        working-directory: ios-app
+        run: python3 scripts/verify_ios_config.py
+
+      - name: Select entitlements profile
+        if: inputs.entitlements_profile == 'paid-dev'
+        working-directory: ios-app
+        run: cp Resources/PrismOS-PaidDev.entitlements Resources/PrismOS.entitlements
+
+      - name: Build upstream MIR AArch64 JIT static library (iphoneos arm64)
+        working-directory: ios-app
+        run: bash scripts/build_mir_ios.sh
+
+      - name: Install XcodeGen & generate Xcode project
+        working-directory: ios-app
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build unsigned arm64 iOS .app
+        working-directory: ios-app
+        run: |
+          xcodebuild \
+            -project PrismOS.xcodeproj \
+            -scheme PrismOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package clean unsigned .ipa & verify Info.plist
+        working-directory: ios-app
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/PrismOS.app"
+          rm -rf Payload ../PrismOS-0.2.0-unsigned.ipa ../PrismOS-0.2.0-unsigned.ipa.sha256
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          rm -rf Payload/PrismOS.app/_CodeSignature Payload/PrismOS.app/embedded.mobileprovision Payload/PrismOS.app/PlugIns
+          python3 -c '
+          import plistlib
+          info = plistlib.loads(open("Payload/PrismOS.app/Info.plist", "rb").read())
+          assert "UILaunchScreen" in info, "Missing UILaunchScreen!"
+          schemes = info.get("LSApplicationQueriesSchemes", [])
+          assert "stikjit" in schemes and "stikdebug" in schemes, f"Missing JIT schemes: {schemes}"
+          print("Verified packaged Info.plist: UILaunchScreen + stikjit/stikdebug intact")
+          '
+          zip -qry ../PrismOS-0.2.0-unsigned.ipa Payload
+          shasum -a 256 ../PrismOS-0.2.0-unsigned.ipa | awk '{print $1 "  PrismOS-0.2.0-unsigned.ipa"}' > ../PrismOS-0.2.0-unsigned.ipa.sha256
+          cat ../PrismOS-0.2.0-unsigned.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismos-ios-jit-ipa
+          path: |
+            PrismOS-0.2.0-unsigned.ipa
+            PrismOS-0.2.0-unsigned.ipa.sha256
