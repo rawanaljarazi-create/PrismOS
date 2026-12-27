@@ -1,38 +1,58 @@
-# One UI Linux Switcher (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.1.1 (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
-Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot). Shuts down One UI when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI cleanly without ever flashing or modifying system partitions.
+Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
-## Quick Install & Launch (Termux or `adb shell` with `su`)
+## Quick Install & Launch (Termux)
+
+Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-su -c 'curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | sh'
+curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 ```
 
-After the first run, the script installs itself to `/data/local/oneui-switcher/bin/oneui-switcher` (and symlinks `oneui-switcher` in Termux and `/data/local/bin`), so you can launch the CUI anytime with:
+The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
 
 ```sh
-su -c oneui-switcher
+su -c /data/local/oneui-switcher/bin/oneui-switcher
 ```
 
 ## Commands
 
 - `oneui-switcher` — Full-screen CUI menu
-- `oneui-switcher install [nura|prismos|runtime|all]` — Download & verify (SHA-256) runtime and OS rootfs
-- `oneui-switcher switch <nura|prismos>` — Detach, shut down One UI, and boot real Phosh GUI on the phone screen
+- `oneui-switcher install [nura|prismos|runtime|all]` — Download & verify (SHA-256) Zygone and the OS rootfs
+- `oneui-switcher switch <nura|prismos>` — Detach, shut down One UI with Zygone, and boot the real Phosh GUI
 - `oneui-switcher back` — Stop guest and restore One UI
 - `oneui-switcher status` — Show kernel, runtime, display path, and installed distros
-- `oneui-switcher logs [list|latest|clear]` — View diagnostic switch logs (also mirrored in `/sdcard/Download/oneui-switcher-logs/`)
+- `oneui-switcher logs [list|latest|clear]` — View diagnostic switch logs (also copied to `/data/media/0/Download/oneui-switcher-logs/`)
 - `oneui-switcher clear-logs` — Delete switcher logs only (asks confirmation, reports space freed)
 - `oneui-switcher remove <nura|prismos|all>` — Remove a distro or uninstall completely
+
+## Runtime
+
+The guest runs in a **root chroot**, inside a private mount namespace when `unshare -m` works. systemd-nspawn is not used (it is not available on Android), and Droidspaces is not downloaded or used.
+
+The display is **Zygone v1.6.0** only. `zygone takeover` runs without `-n`, which does not require Droidspaces or systemd inside the guest: the next desktop that connects gets the phone. If Zygone is missing, its check fails, or takeover is refused, the switch is aborted and One UI is left alone. There is no raw `stop` / DRM fallback.
 
 ## Returning to One UI
 
 1. **Hold Volume Down for 5 seconds** (Zygone built-in shortcut)
-2. **Hold Volume Up + Volume Down together for 3 seconds** (hardware-key watcher)
-3. **Run `back-to-oneui`** inside the guest terminal (or log out of Phosh)
-4. **Reboot the phone** — always boots directly back into One UI
+2. **Run `back-to-oneui`** inside the guest terminal (or log out of Phosh)
+3. **Reboot the phone** — always boots directly back into One UI
+
+## Logs
+
+Switch logs are stored in `/data/local/oneui-switcher/logs` and copied to `/data/media/0/Download/oneui-switcher-logs` (and `/sdcard/Download/oneui-switcher-logs` when that path exists). The saved diagnostics include `/data/local/zygone/log`.
 
 ## Guest Credentials
 
-- **Nura 26.12**: user `user` (UID 10000), default password `147147`
-- **PrismOS 0.4.2**: user `prism` (UID 1000), password `prism`
+- **Nura 26.12**: user `user`, default password `147147`. The image uses UID 10000, which collides with Android app UIDs, so the switcher remaps that user to UID 61000 (or the next free UID) when 10000 is an app UID.
+- **PrismOS 0.4.2**: user `prism` (UID 1000), password `prism`.
+
+Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw` (3004) so they can open network sockets.
+
+## Limitations
+
+- Not yet tested on the Galaxy A22 itself.
+- The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
+- During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
+- The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.

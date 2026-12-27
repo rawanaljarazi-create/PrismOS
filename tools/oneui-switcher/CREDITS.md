@@ -15,6 +15,5 @@ The One UI Linux Switcher (`oneui-switcher.sh`) is MIT-licensed and packages or 
    - Downloaded directly at install time from upstream GitHub Releases with SHA-256 verification.
    - Provides native Android SurfaceFlinger -> Wayland socket and safe One UI takeover/restore.
 
-4. **Droidspaces v7.6.0** — https://github.com/ravindu644/Droidspaces-OSS (GPLv3)
-   - Downloaded directly at install time from upstream GitHub Releases with SHA-256 verification.
-   - Optional static ARM64 container runtime used automatically when the host kernel supports required namespaces/cgroups.
+4. **Droidspaces** — https://github.com/ravindu644/Droidspaces-OSS (GPLv3)
+   - Not downloaded or used by this switcher. The guest runs in a root chroot.

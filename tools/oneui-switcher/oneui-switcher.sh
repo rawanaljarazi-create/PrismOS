@@ -3,15 +3,21 @@
 # Runs real upstream Phosh GUI on rooted ARM64 Samsung/Android devices,
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
-# Install & launch:
-#   su -c 'curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | sh'
+# Install & launch (Termux's curl downloads; the root shell runs it):
+#   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
 
 set -u
 
-VERSION="0.1.0"
+# Root shells on Android (su -c) do not have Termux's PATH, so curl/unzip from
+# Termux are invisible. Put Android's own directories FIRST so start/stop/mount/
+# umount/chroot stay Android's toybox tools, then append Termux for curl/unzip/tar.
+PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
+export PATH
+
+VERSION="0.1.1"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
@@ -28,15 +34,11 @@ PRISM_TARBALL="prismos-0.4.2-arm64-rootfs.tar.gz"
 PRISM_URL="${RELEASE_BASE}/${PRISM_TARBALL}"
 PRISM_SHA256="1fe357e19a8f2d3f10e9114e46ad54f1a5cea8edfdd3e573d636e97364b8311a"
 PRISM_USER="prism"
-PRISM_UID="1000"
 
 ZYGONE_ZIP="zygone-v1.6.0-22575f1.zip"
 ZYGONE_URL="https://github.com/ravindu644/zygone/releases/download/v1.6.0/${ZYGONE_ZIP}"
 ZYGONE_SHA256="2e378bd1aa5526ca259f58de1f51f471aab52b538f4a96df9500cba9e7b5c32d"
 
-DROIDSPACES_TGZ="droidspaces-v7.6.0-863eed3c.tar.gz"
-DROIDSPACES_URL="https://github.com/ravindu644/Droidspaces-OSS/releases/download/v7.6.0/${DROIDSPACES_TGZ}"
-DROIDSPACES_SHA256="600736689959a302b31893e20274b63b9c557dfb0f93b3aea566d7a86d2dd4b9"
 
 # Directories (strictly on /data and /sdcard/Download — never touches One UI partitions)
 BASE_DIR="/data/local/oneui-switcher"
@@ -46,11 +48,19 @@ ROOTFS_DIR="${BASE_DIR}/rootfs"
 CACHE_DIR="${BASE_DIR}/cache"
 STATE_DIR="${BASE_DIR}/state"
 DATA_LOG_DIR="${BASE_DIR}/logs"
+# /sdcard is often missing inside a root shell; /data/media/0 is the real path.
+MEDIA_LOG_DIR="/data/media/0/Download/oneui-switcher-logs"
 SDCARD_LOG_DIR="/sdcard/Download/oneui-switcher-logs"
+PUBLIC_LOG_DIRS="${MEDIA_LOG_DIR} ${SDCARD_LOG_DIR} /storage/emulated/0/Download/oneui-switcher-logs"
 ZYGONE_DIR="/data/local/zygone"
 ZYGONE_BIN="${ZYGONE_DIR}/bin/zygone"
 ZYGONE_GUEST="${ZYGONE_DIR}/guest"
-DS_BIN="${BIN_DIR}/droidspaces"
+
+TERMUX_BIN="/data/data/com.termux/files/usr/bin"
+GUEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ANDROID_INET_GID=3003
+ANDROID_NET_RAW_GID=3004
+NURA_SAFE_UID=61000
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -118,10 +128,10 @@ check_root() {
   fi
   if [ "$(id -u)" -ne 0 ]; then
     err "Root privileges (su) are required."
-    printf 'Run from Termux or adb shell as root:\n' >&2
-    printf '  su -c "curl -fsSL %s | sh"\n' "$SELF_URL" >&2
+    printf 'Run from Termux (Termux curl downloads, root runs it):\n' >&2
+    printf '  curl -fsSL %s | su -c sh\n' "$SELF_URL" >&2
     printf 'Or if already installed:\n' >&2
-    printf '  su -c "%s"\n' "$SELF_BIN" >&2
+    printf '  su -c %s\n' "$SELF_BIN" >&2
     exit 1
   fi
 }
@@ -129,28 +139,47 @@ check_root() {
 ensure_dirs() {
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
   mkdir -p "$BIN_DIR" "$ROOTFS_DIR" "$CACHE_DIR" "$STATE_DIR" "$DATA_LOG_DIR"
-  if [ -d /sdcard/Download ] && [ -w /sdcard/Download ]; then
-    mkdir -p "$SDCARD_LOG_DIR" 2>/dev/null || true
-  fi
+  for _d in $PUBLIC_LOG_DIRS; do
+    _parent="$(dirname "$_d")"
+    if [ -d "$_parent" ]; then
+      mkdir -p "$_d" 2>/dev/null || true
+    fi
+  done
 }
 
 self_install() {
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
   ensure_dirs
-  if [ -f "$0" ] && [ "$0" != "$SELF_BIN" ] && [ "$0" != "sh" ] && [ "$0" != "-sh" ] && [ "$0" != "bash" ]; then
-    cp "$0" "$SELF_BIN" 2>/dev/null || true
-    chmod 755 "$SELF_BIN" 2>/dev/null || true
-  elif [ ! -x "$SELF_BIN" ]; then
+  _self="$0"
+  if [ -f "$_self" ] && [ "$_self" != "$SELF_BIN" ]; then
+    # Run from a real file: install/update the installed copy from it.
+    if ! cmp -s "$_self" "$SELF_BIN" 2>/dev/null; then
+      cp "$_self" "${SELF_BIN}.tmp" 2>/dev/null && mv "${SELF_BIN}.tmp" "$SELF_BIN" && chmod 755 "$SELF_BIN"
+    fi
+  elif [ "$_self" != "$SELF_BIN" ]; then
+    # Run from a pipe (curl ... | su -c sh): $0 is "sh", so re-download the
+    # published script and ALWAYS replace an older installed copy.
     if command -v curl >/dev/null 2>&1; then
-      if curl -fsSL "$SELF_URL" -o "$SELF_BIN.tmp" 2>/dev/null; then mv "$SELF_BIN.tmp" "$SELF_BIN" && chmod 755 "$SELF_BIN"; fi
+      if curl -fsSL "$SELF_URL" -o "${SELF_BIN}.tmp" 2>/dev/null && head -n 1 "${SELF_BIN}.tmp" | grep -q '^#!/bin/sh'; then
+        if ! cmp -s "${SELF_BIN}.tmp" "$SELF_BIN" 2>/dev/null; then
+          mv "${SELF_BIN}.tmp" "$SELF_BIN" && chmod 755 "$SELF_BIN"
+          ok "Installed/updated $SELF_BIN"
+        else
+          rm -f "${SELF_BIN}.tmp"
+        fi
+      else
+        rm -f "${SELF_BIN}.tmp"
+        warn "Could not refresh $SELF_BIN from $SELF_URL"
+      fi
     fi
   fi
-  # Convenience symlinks so user can run 'oneui-switcher' directly
+  chmod 755 "$SELF_BIN" 2>/dev/null || true
+  # Convenience symlinks (may be shadowed by PATH; the full path always works)
   if [ -x "$SELF_BIN" ]; then
     mkdir -p /data/local/bin 2>/dev/null || true
     ln -sf "$SELF_BIN" /data/local/bin/oneui-switcher 2>/dev/null || true
-    if [ -d /data/data/com.termux/files/usr/bin ]; then
-      ln -sf "$SELF_BIN" /data/data/com.termux/files/usr/bin/oneui-switcher 2>/dev/null || true
+    if [ -d "$TERMUX_BIN" ]; then
+      ln -sf "$SELF_BIN" "${TERMUX_BIN}/oneui-switcher" 2>/dev/null || true
     fi
   fi
 }
@@ -214,41 +243,28 @@ download_verified() {
 }
 
 detect_runtime() {
-  # 1. systemd-nspawn (only if binary exists AND kernel has PID namespace + cgroups)
-  if command -v systemd-nspawn >/dev/null 2>&1 && [ -e /proc/self/ns/pid ] && [ -d /sys/fs/cgroup ]; then
-    echo "systemd-nspawn"
-    return 0
-  fi
-  # 2. Droidspaces (if installed and passes kernel check)
-  if [ -x "$DS_BIN" ]; then
-    if "$DS_BIN" check >/dev/null 2>&1; then
-      echo "droidspaces"
-      return 0
-    fi
-  fi
-  # 3. Root chroot (with unshare --mount if available) — universal on stock Android vendor kernels
-  if command -v unshare >/dev/null 2>&1 && unshare --mount true >/dev/null 2>&1; then
-    echo "chroot-unshare"
+  # The guest always runs in a root chroot. When the kernel allows it, the
+  # chroot runs inside a private mount namespace so its mounts never leak to
+  # the host and disappear when the switch process exits.
+  # systemd-nspawn is not available on Android; Droidspaces is not used.
+  if command -v unshare >/dev/null 2>&1 && unshare -m true >/dev/null 2>&1; then
+    echo "chroot (private mount namespace)"
   else
     echo "chroot"
   fi
 }
 
 detect_display_backend() {
-  if [ -x "$ZYGONE_BIN" ]; then
-    if "$ZYGONE_BIN" check >/dev/null 2>&1; then
-      echo "zygone"
-      return 0
-    fi
-  fi
-  if [ -e /dev/dri/card0 ]; then
-    echo "drm-kms"
+  # Zygone is the only supported display path. There is no raw DRM/KMS
+  # fallback: stopping Android by hand can trip RescueParty.
+  if [ ! -x "$ZYGONE_BIN" ]; then
+    echo "zygone-not-installed"
     return 0
   fi
-  if [ -x "$ZYGONE_BIN" ]; then
-    echo "zygone-unverified"
+  if "$ZYGONE_BIN" check >/dev/null 2>&1; then
+    echo "zygone"
   else
-    echo "not-installed"
+    echo "zygone-check-failed"
   fi
 }
 
@@ -289,34 +305,90 @@ install_zygone() {
   "$ZYGONE_BIN" check || warn "zygone check reported warnings; see details above."
 }
 
-install_droidspaces() {
-  info "Installing Droidspaces v7.6.0 static ARM64 container runtime (optional, auto-tested against kernel)..."
-  _tgz="${CACHE_DIR}/${DROIDSPACES_TGZ}"
-  download_verified "$DROIDSPACES_URL" "$_tgz" "$DROIDSPACES_SHA256" || return 1
-  if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
+# Droidspaces is intentionally not installed or used: the guest runs in a chroot.
 
-  _tmp="${CACHE_DIR}/ds-extract"
-  rm -rf "$_tmp"
-  mkdir -p "$_tmp"
-  tar -xzf "$_tgz" -C "$_tmp"
-  _found="$(find "$_tmp" -type f \( -name 'droidspaces-arm64' -o -name 'droidspaces-aarch64' -o -name 'droidspaces' \) | head -n 1)"
-  if [ -n "$_found" ] && [ -f "$_found" ]; then
-    cp "$_found" "$DS_BIN"
-    chmod 755 "$DS_BIN"
-    ok "Droidspaces installed at $DS_BIN"
-    if "$DS_BIN" check >/dev/null 2>&1; then
-      ok "Kernel supports Droidspaces containers!"
-    else
-      warn "This vendor kernel lacks some namespace/cgroup features for Droidspaces; switcher will automatically use root chroot."
-    fi
-  else
-    warn "Droidspaces arm64 binary not found in tarball; switcher will use root chroot."
+guest_uid_of() {
+  # Print the UID of user $2 inside rootfs $1
+  awk -F: -v u="$2" '$1 == u { print $3; exit }' "${1}/etc/passwd" 2>/dev/null
+}
+
+android_uid_taken() {
+  # True if an installed Android package owns this uid (packages.list: "pkg uid ...")
+  _u="$1"
+  if [ -r /data/system/packages.list ] && awk -v u="$_u" '$2 == u { f = 1 } END { exit !f }' /data/system/packages.list; then
+    return 0
   fi
-  rm -rf "$_tmp"
+  return 1
+}
+
+chown_tree_id() {
+  # $1 rootfs, $2 old id, $3 new id, $4 u|g. Uses -printf so toybox find works (no -uid).
+  _rf="$1"; _old="$2"; _new="$3"; _kind="$4"
+  if [ "$_kind" = "u" ]; then _fmt='%U'; else _fmt='%G'; fi
+  find "$_rf" -xdev -printf "${_fmt} %p\n" 2>/dev/null | while IFS= read -r _ent; do
+    _id="${_ent%% *}"
+    _p="${_ent#* }"
+    if [ "$_id" = "$_old" ]; then
+      if [ "$_kind" = "u" ]; then
+        chown -h "$_new" "$_p" 2>/dev/null || true
+      else
+        chgrp -h "$_new" "$_p" 2>/dev/null || true
+      fi
+    fi
+  done
+}
+
+prepare_guest_ids() {
+  # Nura's user is uid/gid 10000. Android app uids start at 10000, so 10000 is
+  # normally an installed app. Sharing that uid would give the guest that app's
+  # identity, so move the guest user to a free high uid (61000+).
+  _rf="$1"; _d="$2"
+  [ "$_d" = "nura" ] || return 0
+  _cur="$(guest_uid_of "$_rf" "$NURA_USER")"
+  [ -n "$_cur" ] || return 0
+  [ "$_cur" = "$NURA_UID" ] || return 0
+  if [ -r /data/system/packages.list ] && ! android_uid_taken "$NURA_UID"; then
+    info "Nura uid ${NURA_UID} is not used by an Android app; keeping it."
+    return 0
+  fi
+  _new="$NURA_SAFE_UID"
+  while android_uid_taken "$_new" || grep -q ":x:${_new}:" "${_rf}/etc/passwd" 2>/dev/null || grep -q ":x:${_new}:" "${_rf}/etc/group" 2>/dev/null; do
+    _new=$(( _new + 1 ))
+  done
+  _gid="$(awk -F: -v u="$NURA_USER" '$1 == u { print $4; exit }' "${_rf}/etc/passwd")"
+  info "Nura uid ${NURA_UID} collides with Android app uids; remapping user '${NURA_USER}' to uid ${_new}..."
+  chown_tree_id "$_rf" "$NURA_UID" "$_new" u
+  if [ "$_gid" = "$NURA_UID" ]; then
+    chown_tree_id "$_rf" "$NURA_UID" "$_new" g
+    awk -F: -v OFS=: -v g="$NURA_UID" -v n="$_new" '$3 == g { $3 = n } { print }' "${_rf}/etc/group" > "${_rf}/etc/group.tmp" && mv "${_rf}/etc/group.tmp" "${_rf}/etc/group"
+    sed -i "s/^\(${NURA_USER}:[^:]*:[^:]*:\)${NURA_UID}:/\1${_new}:/" "${_rf}/etc/passwd"
+  fi
+  sed -i "s/^\(${NURA_USER}:[^:]*:\)${NURA_UID}:/\1${_new}:/" "${_rf}/etc/passwd"
+  ok "Nura user '${NURA_USER}' now uid $(guest_uid_of "$_rf" "$NURA_USER")"
+}
+
+add_group_member() {
+  # $1 group file, $2 group name, $3 gid, $4 user
+  _gf="$1"; _gn="$2"; _gg="$3"; _gu="$4"
+  [ -f "$_gf" ] || return 0
+  if awk -F: -v g="$_gg" '$3 == g { f = 1 } END { exit !f }' "$_gf"; then
+    awk -F: -v OFS=: -v g="$_gg" -v u="$_gu" '
+      $3 == g {
+        n = split($4, m, ",")
+        have = 0
+        for (i = 1; i <= n; i++) if (m[i] == u) have = 1
+        if (!have) $4 = ($4 == "" ? u : $4 "," u)
+      }
+      { print }
+    ' "$_gf" > "${_gf}.tmp" && cat "${_gf}.tmp" > "$_gf" && rm -f "${_gf}.tmp"
+  else
+    printf '%s:x:%s:%s\n' "$_gn" "$_gg" "$_gu" >> "$_gf"
+  fi
 }
 
 install_guest_helpers() {
   _rootfs="$1"
+  _guser="${2:-}"
   mkdir -p "${_rootfs}/usr/local/bin" "${_rootfs}/etc/phosh"
   cat > "${_rootfs}/usr/local/bin/back-to-oneui" <<'EOF'
 #!/bin/sh
@@ -326,13 +398,22 @@ pkill -TERM phosh 2>/dev/null || true
 pkill -TERM phoc 2>/dev/null || true
 exit 0
 EOF
-  chmod 755 "${_rootfs}/usr/local/bin/back-to-oneui"
-  ln -sf /usr/local/bin/back-to-oneui "${_rootfs}/usr/local/bin/oneui-back"
+chmod 755 "${_rootfs}/usr/local/bin/back-to-oneui"
+ln -sf /usr/local/bin/back-to-oneui "${_rootfs}/usr/local/bin/oneui-back"
 
-  # Ensure DNS works inside guest
-  if [ ! -f "${_rootfs}/etc/resolv.conf" ] || [ ! -s "${_rootfs}/etc/resolv.conf" ]; then
-    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rootfs}/etc/resolv.conf"
-  fi
+# Android only allows network sockets to aid_inet (3003) / aid_net_raw (3004).
+if [ -n "$_guser" ]; then
+  add_group_member "${_rootfs}/etc/group" aid_inet "$ANDROID_INET_GID" "$_guser"
+  add_group_member "${_rootfs}/etc/group" aid_net_raw "$ANDROID_NET_RAW_GID" "$_guser"
+fi
+
+# Ensure DNS works inside guest
+if [ -L "${_rootfs}/etc/resolv.conf" ] && [ ! -e "${_rootfs}/etc/resolv.conf" ]; then
+  rm -f "${_rootfs}/etc/resolv.conf"
+fi
+if [ ! -e "${_rootfs}/etc/resolv.conf" ] || [ ! -s "${_rootfs}/etc/resolv.conf" ]; then
+  printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rootfs}/etc/resolv.conf"
+fi
 }
 
 install_distro() {
@@ -352,12 +433,10 @@ install_distro() {
       ;;
     runtime)
       install_zygone
-      install_droidspaces
       return 0
       ;;
     all)
       install_zygone
-      install_droidspaces
       install_distro nura
       install_distro prismos
       return 0
@@ -372,9 +451,6 @@ install_distro() {
   if [ ! -x "$ZYGONE_BIN" ]; then
     install_zygone || warn "Zygone install failed; continuing with distro install."
   fi
-  if [ ! -x "$DS_BIN" ]; then
-    install_droidspaces || true
-  fi
 
   info "Installing $_label..."
   download_verified "$_url" "$_file" "$_sha" || return 1
@@ -386,34 +462,163 @@ install_distro() {
   _dest="${ROOTFS_DIR}/${_d}"
   if [ -d "$_dest" ]; then
     info "Replacing previous ${_d} rootfs at $_dest..."
-    unmount_guest "$_dest"
-    rm -rf "$_dest"
+    if ! safe_rm_rootfs "$_dest"; then
+      return 1
+    fi
   fi
   mkdir -p "$_dest"
   info "Extracting rootfs to $_dest (this may take 1-2 minutes on flash storage)..."
-  if ! tar -xzf "$_file" -C "$_dest"; then
+  if ! extract_rootfs "$_file" "$_dest"; then
     err "Extraction failed for $_file (check free space on /data)."
     return 1
   fi
-  install_guest_helpers "$_dest"
+  if ! verify_extraction "$_d" "$_dest"; then
+    return 1
+  fi
+  prepare_guest_ids "$_dest" "$_d"
+  case "$_d" in
+    nura) install_guest_helpers "$_dest" "$NURA_USER" ;;
+    prismos) install_guest_helpers "$_dest" "$PRISM_USER" ;;
+  esac
   rm -f "$_file"
   ok "$_label installed at $_dest"
 }
 
-unmount_guest() {
-  _rootfs="$1"
-  for _sub in run/zygone dev/shm dev/pts dev proc sys; do
-    if [ -d "${_rootfs}/${_sub}" ]; then
-      umount -l "${_rootfs}/${_sub}" 2>/dev/null || true
+
+extract_rootfs() {
+  # Preserve numeric ownership, permissions and setuid bits.
+  # toybox tar (Android /system/bin/tar) keeps owner and mode when run as root,
+  # but prefer GNU tar from Termux or busybox when present.
+  _arc="$1"; _to="$2"
+  if [ -x "${TERMUX_BIN}/tar" ] && "${TERMUX_BIN}/tar" --version 2>/dev/null | grep -q 'GNU tar'; then
+    info "Extracting with Termux GNU tar..."
+    "${TERMUX_BIN}/tar" --numeric-owner -xzpf "$_arc" -C "$_to"
+    return $?
+  fi
+  if command -v busybox >/dev/null 2>&1 && busybox tar --help 2>&1 | grep -q 'tar'; then
+    info "Extracting with busybox tar..."
+    busybox tar -xzpf "$_arc" -C "$_to"
+    return $?
+  fi
+  info "Extracting with $(command -v tar || echo tar)..."
+  tar -xzpf "$_arc" -C "$_to" 2>/dev/null || tar -xzf "$_arc" -C "$_to"
+}
+
+verify_extraction() {
+  _d="$1"; _to="$2"
+  if [ ! -x "${_to}/usr/bin/phoc" ]; then
+    err "${_d} rootfs is incomplete after extraction (phoc missing)."
+    return 1
+  fi
+  if [ "$_d" = "nura" ]; then
+    if [ ! -u "${_to}/usr/bin/su" ]; then
+      err "Nura /usr/bin/su lost its setuid bit during extraction; the desktop user cannot be started."
+      return 1
     fi
+    _own="$(stat -c %u "${_to}/usr/bin/su" 2>/dev/null || echo ?)"
+    if [ "$_own" != "0" ]; then
+      err "Nura /usr/bin/su is owned by uid ${_own}, expected root. Extraction did not preserve ownership."
+      return 1
+    fi
+  else
+    _own="$(stat -c %u "${_to}/etc/passwd" 2>/dev/null || echo ?)"
+    if [ "$_own" != "1000" ] && [ "$_own" != "0" ]; then
+      warn "PrismOS /etc/passwd owner is uid ${_own} (archive owner is 1000)."
+    fi
+  fi
+  ok "Extraction preserved ownership and permissions for ${_d}."
+  return 0
+}
+
+mounts_under() {
+  # Print mount points equal to or below $1 (mount points escape spaces as \\040)
+  _root="${1%/}"
+  awk -v p="$_root" '
+    {
+      m = $2
+      gsub(/\\040/, " ", m)
+      if (m == p || index(m, p "/") == 1) print m
+    }
+  ' /proc/mounts 2>/dev/null
+}
+
+unmount_guest() {
+  # Unmount every mount at or below the rootfs, deepest first, and verify.
+  # Returns 1 if anything is still mounted, so callers must not rm -rf.
+  _rootfs="$1"
+  [ -d "$_rootfs" ] || return 0
+  _tries=0
+  while [ "$_tries" -lt 6 ]; do
+    _left="$(mounts_under "$_rootfs")"
+    [ -z "$_left" ] && return 0
+    printf '%s\n' "$_left" | awk '{ print length($0), $0 }' | sort -nr | cut -d' ' -f2- | while IFS= read -r _mp; do
+      [ -n "$_mp" ] || continue
+      umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true
+    done
+    _tries=$(( _tries + 1 ))
+    [ -n "$(mounts_under "$_rootfs")" ] && sleep 1
   done
+  _left="$(mounts_under "$_rootfs")"
+  if [ -n "$_left" ]; then
+    echo "[ERR] Still mounted under ${_rootfs}:"
+    printf '%s\n' "$_left"
+    return 1
+  fi
+  return 0
+}
+
+safe_rm_rootfs() {
+  _rootfs="$1"
+  [ -e "$_rootfs" ] || return 0
+  case "$_rootfs" in
+    "${ROOTFS_DIR}"/*) ;;
+    *) err "Refusing to delete unexpected path: $_rootfs"; return 1 ;;
+  esac
+  if ! unmount_guest "$_rootfs"; then
+    err "Refusing to delete ${_rootfs}: mounts remain, and deleting could erase host /dev, /proc or /sys."
+    return 1
+  fi
+  # Final guard: never delete through a mount point.
+  if [ -n "$(mounts_under "$_rootfs")" ]; then
+    err "Refusing to delete ${_rootfs}: mount check failed."
+    return 1
+  fi
+  rm -rf "$_rootfs"
 }
 
 sync_log_to_sdcard() {
   _log_path="$1"
-  if [ -f "$_log_path" ] && [ -d /sdcard/Download ]; then
-    mkdir -p "$SDCARD_LOG_DIR" 2>/dev/null || true
-    cp -f "$_log_path" "${SDCARD_LOG_DIR}/$(basename "$_log_path")" 2>/dev/null || true
+  [ -f "$_log_path" ] || return 0
+  _seen=""
+  for _d in $PUBLIC_LOG_DIRS; do
+    _parent="$(dirname "$_d")"
+    [ -d "$_parent" ] || continue
+    mkdir -p "$_d" 2>/dev/null || continue
+    # /sdcard and /storage/emulated/0 are usually the same as /data/media/0
+    _real="$(readlink -f "$_d" 2>/dev/null || echo "$_d")"
+    case " $_seen " in *" $_real "*) continue ;; esac
+    _seen="$_seen $_real"
+    cp -f "$_log_path" "${_d}/$(basename "$_log_path")" 2>/dev/null || true
+    for _z in "${ZYGONE_DIR}/log" "${ZYGONE_DIR}/log.old"; do
+      if [ -f "$_z" ]; then
+        cp -f "$_z" "${_d}/zygone-$(basename "$_z").txt" 2>/dev/null || true
+      fi
+    done
+    chmod 664 "${_d}"/* 2>/dev/null || true
+  done
+}
+
+append_zygone_log() {
+  echo ""
+  echo "--- ZYGONE LOG (${ZYGONE_DIR}/log) ---"
+  if [ -f "${ZYGONE_DIR}/log" ]; then
+    cat "${ZYGONE_DIR}/log" 2>/dev/null || true
+  else
+    echo "(no ${ZYGONE_DIR}/log)"
+  fi
+  if [ -f "${ZYGONE_DIR}/log.old" ]; then
+    echo "--- ZYGONE LOG (${ZYGONE_DIR}/log.old) ---"
+    cat "${ZYGONE_DIR}/log.old" 2>/dev/null || true
   fi
 }
 
@@ -467,76 +672,86 @@ write_switch_diagnostics() {
   }
 }
 
-watch_hwkeys() {
-  # Watches for Volume Up + Volume Down held together for 3 seconds using Android getevent
-  if ! command -v getevent >/dev/null 2>&1; then
-    return 0
-  fi
-  _vu=0
-  _vd=0
-  _both_since=0
-  getevent -lt 2>/dev/null | while IFS= read -r _line; do
-    case "$_line" in
-      *KEY_VOLUMEUP*DOWN*)   _vu=1 ;;
-      *KEY_VOLUMEUP*UP*)     _vu=0; _both_since=0 ;;
-      *KEY_VOLUMEDOWN*DOWN*) _vd=1 ;;
-      *KEY_VOLUMEDOWN*UP*)   _vd=0; _both_since=0 ;;
-    esac
-    if [ "$_vu" -eq 1 ] && [ "$_vd" -eq 1 ]; then
-      _now="$(date +%s)"
-      if [ "$_both_since" -eq 0 ]; then
-        _both_since="$_now"
-      elif [ $(( _now - _both_since )) -ge 3 ]; then
-        echo "[HWKEY] Volume Up + Volume Down held for 3s -> restoring One UI!"
-        touch "${STATE_DIR}/return-requested"
-        pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
-        pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
-        if [ -x "$ZYGONE_BIN" ]; then
-          "$ZYGONE_BIN" stop 2>/dev/null || true
-        fi
-        break
-      fi
+escape_app_cgroup() {
+  # Move this process out of the Termux app cgroup so Android killing or
+  # freezing Termux does not kill the switch.
+  _pid="$$"
+  for _cg in /sys/fs/cgroup/cgroup.procs \
+             /dev/cpuctl/cgroup.procs \
+             /dev/cpuset/cgroup.procs \
+             /dev/stune/cgroup.procs \
+             /acct/cgroup.procs \
+             /sys/fs/cgroup/cpu/cgroup.procs \
+             /sys/fs/cgroup/freezer/cgroup.procs; do
+    if [ -w "$_cg" ]; then
+      echo "$_pid" > "$_cg" 2>/dev/null || true
     fi
+  done
+  echo "[DAEMON] pid ${_pid} cgroup: $(tr '\n' ' ' < /proc/self/cgroup 2>/dev/null)"
+}
+
+android_ui_running() {
+  pidof zygote >/dev/null 2>&1 || pidof zygote64 >/dev/null 2>&1 || pidof system_server >/dev/null 2>&1
+}
+
+watch_android_return() {
+  # If Zygone ends the takeover (Volume Down held 5 s, Zygone menu, or the
+  # desktop disconnects), Android's UI comes back while the guest may still
+  # run. Detect that and stop the guest so cleanup and unmounts happen.
+  # This does not read input devices, so it cannot interfere with Zygone.
+  _rootfs="$1"
+  _seen_down=0
+  while :; do
+    if [ -f "${_rootfs}/run/oneui-switcher-return" ] || [ -f "${STATE_DIR}/return-requested" ]; then
+      echo "[WATCH] Return to One UI requested."
+      pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
+      pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
+      return 0
+    fi
+    if android_ui_running; then
+      if [ "$_seen_down" -eq 1 ]; then
+        sleep 2
+        if android_ui_running; then
+          echo "[WATCH] Android UI is running again; stopping the guest."
+          pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
+          pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
+          return 0
+        fi
+      fi
+    else
+      _seen_down=1
+    fi
+    sleep 2
   done
 }
 
+RESTORED_ONCE=0
 restore_oneui() {
-  _mode="${1:-zygone}"
-  echo "[RESTORE] Restoring One UI (mode=${_mode}) at $(date -Iseconds 2>/dev/null || date)..."
-  # Stop any running guest Phosh/phoc
+  if [ "$RESTORED_ONCE" -eq 1 ]; then
+    return 0
+  fi
+  RESTORED_ONCE=1
+  echo "[RESTORE] Restoring One UI at $(date -Iseconds 2>/dev/null || date)..."
   pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
   pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
   sleep 1
   pkill -KILL -f "/usr/bin/phoc" 2>/dev/null || true
 
-  # Unmount both rootfses safely
-  unmount_guest "${ROOTFS_DIR}/nura"
-  unmount_guest "${ROOTFS_DIR}/prismos"
+  unmount_guest "${ROOTFS_DIR}/nura" || echo "[RESTORE] WARNING: nura mounts remain"
+  unmount_guest "${ROOTFS_DIR}/prismos" || echo "[RESTORE] WARNING: prismos mounts remain"
 
-  # Stop Zygone takeover if active (Zygone restores netd + Android UI)
+  # zygone stop ends the takeover and brings netd and Android's UI back.
   if [ -x "$ZYGONE_BIN" ]; then
     "$ZYGONE_BIN" stop 2>&1 || true
   fi
 
-  # Guarantee Android framework & SurfaceFlinger are started back up
-  if [ "$_mode" = "drm-kms" ] || [ "$_mode" = "force" ]; then
-    if command -v start >/dev/null 2>&1; then
-      start surfaceflinger 2>/dev/null || true
-      start zygote 2>/dev/null || true
-      start zygote_secondary 2>/dev/null || true
-      start 2>/dev/null || true
-    fi
-  else
-    # Verify zygote came back after zygone stop; if not, call start
-    sleep 2
-    if ! pidof zygote >/dev/null 2>&1 && ! pidof zygote64 >/dev/null 2>&1; then
-      echo "[RESTORE] zygote not yet running after zygone stop; invoking Android 'start'..."
-      start surfaceflinger 2>/dev/null || true
-      start 2>/dev/null || true
-    fi
+  sleep 2
+  if ! android_ui_running; then
+    echo "[RESTORE] Android UI not running after zygone stop; asking Android to start it..."
+    start 2>/dev/null || true
   fi
 
-  rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested" "${STATE_DIR}/hwkey.pid"
+  rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested" "${STATE_DIR}/hwkey.pid" "${STATE_DIR}/daemon.pid"
   echo "[RESTORE] One UI restore sequence complete."
 }
 
@@ -545,9 +760,13 @@ daemon_switch() {
   _log_file="$2"
   _rootfs="${ROOTFS_DIR}/${_distro}"
 
+  trap '' HUP
+  escape_app_cgroup
+  echo "$$" > "${STATE_DIR}/daemon.pid" 2>/dev/null || true
+
   case "$_distro" in
-    nura)    _guser="$NURA_USER";  _guid="$NURA_UID" ;;
-    prismos) _guser="$PRISM_USER"; _guid="$PRISM_UID" ;;
+    nura)    _guser="$NURA_USER" ;;
+    prismos) _guser="$PRISM_USER" ;;
     *)       echo "[ERR] Unknown distro: $_distro"; exit 1 ;;
   esac
 
@@ -557,59 +776,69 @@ daemon_switch() {
   write_switch_diagnostics "$_distro" "$_runtime" "$_display"
   sync_log_to_sdcard "$_log_file"
 
-  if [ "$_display" = "not-installed" ]; then
-    echo "[ERR] Neither Zygone nor /dev/dri/card0 is available. Cannot display real GUI."
-    echo "[ERR] Run 'oneui-switcher install runtime' first."
+  if [ "$_display" != "zygone" ]; then
+    echo "[ERR] Zygone is not ready (display: ${_display}). Refusing to switch; One UI was not touched."
+    echo "[ERR] Run '${SELF_BIN} install runtime' and check '${ZYGONE_BIN} check'."
+    append_zygone_log
     sync_log_to_sdcard "$_log_file"
     exit 1
+  fi
+
+  _guid="$(guest_uid_of "$_rootfs" "$_guser")"
+  if [ -z "$_guid" ]; then
+    echo "[ERR] Could not find user '${_guser}' in ${_rootfs}/etc/passwd."
+    exit 1
+  fi
+
+  # Enter a private mount namespace before mounting anything.
+  if [ "${ONEUI_PRIVATE_NS:-0}" != "1" ] && command -v unshare >/dev/null 2>&1 && unshare -m true >/dev/null 2>&1; then
+    echo "[RUNTIME] Re-executing inside a private mount namespace."
+    export ONEUI_PRIVATE_NS=1
+    exec unshare -m "$SELF_BIN" _daemon-switch "$_distro" "$_log_file"
+  fi
+  if [ "${ONEUI_PRIVATE_NS:-0}" = "1" ]; then
+    mount --make-rprivate / 2>/dev/null || mount -o rprivate / 2>/dev/null || echo "[RUNTIME] Could not mark mounts private; will verify unmounts explicitly."
   fi
 
   echo "$_distro" > "${STATE_DIR}/active"
   rm -f "${STATE_DIR}/return-requested" "${_rootfs}/run/oneui-switcher-return"
 
-  # Start hardware-key watcher (Vol Up + Vol Down held 3s)
-  watch_hwkeys &
-  _hw_pid=$!
-  echo "$_hw_pid" > "${STATE_DIR}/hwkey.pid"
-
-  # Ensure cleanup & One UI restore on ANY exit
+  _watch_pid=""
   trap '
-    kill "$_hw_pid" 2>/dev/null || true
-    restore_oneui "$_display"
+    [ -n "$_watch_pid" ] && kill "$_watch_pid" 2>/dev/null
+    restore_oneui
+    append_zygone_log
     sync_log_to_sdcard "$_log_file"
-  ' EXIT INT TERM HUP
+  ' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  # Step 1: Shut down One UI & prepare real display
-  if [ "$_display" = "zygone" ] || [ "$_display" = "zygone-unverified" ]; then
-    echo "[DISPLAY] Starting Zygone daemon & takeover (shuts down One UI, exposes native Wayland socket)..."
-    "$ZYGONE_BIN" daemon 2>&1 || true
-    sleep 1
-    "$ZYGONE_BIN" takeover 2>&1 &
-    _zygone_pid=$!
-
-    # Wait up to 30s for /data/local/zygone/guest/wayland-0
-    _w=0
-    while [ ! -S "${ZYGONE_GUEST}/wayland-0" ] && [ "$_w" -lt 30 ]; do
-      sleep 1
-      _w=$(( _w + 1 ))
-    done
-    if [ ! -S "${ZYGONE_GUEST}/wayland-0" ]; then
-      echo "[ERR] Zygone Wayland socket did not appear at ${ZYGONE_GUEST}/wayland-0 after 30s."
-      kill "$_zygone_pid" 2>/dev/null || true
-      exit 1
-    fi
-    chmod 777 "$ZYGONE_GUEST" 2>/dev/null || true
-    chmod 666 "${ZYGONE_GUEST}/wayland-0" 2>/dev/null || true
-    echo "[DISPLAY] Zygone Wayland socket ready at ${ZYGONE_GUEST}/wayland-0"
-  elif [ "$_display" = "drm-kms" ]; then
-    echo "[DISPLAY] Stopping One UI & SurfaceFlinger for direct DRM/KMS (/dev/dri/card0)..."
-    stop 2>&1 || true
-    stop surfaceflinger 2>&1 || true
-    sleep 2
+  echo "[DISPLAY] Starting Zygone daemon..."
+  if ! "$ZYGONE_BIN" daemon 2>&1; then
+    echo "[ERR] zygone daemon failed."
+    exit 1
   fi
+  sleep 1
 
-  # Step 2: Mount pseudo-filesystems & display socket into guest
-  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" "${_rootfs}/dev/pts"            "${_rootfs}/dev/shm" "${_rootfs}/run/dbus" "${_rootfs}/run/zygone"            "${_rootfs}/run/user/${_guid}" "${_rootfs}/tmp"
+  # Run takeover synchronously. Without -n, Zygone starts no container: the
+  # next desktop that connects gets the phone. A refusal returns 1 and must
+  # abort, because the wayland socket already exists from 'zygone daemon'.
+  echo "[DISPLAY] Running zygone takeover (stops One UI)..."
+  if ! "$ZYGONE_BIN" takeover 2>&1; then
+    echo "[ERR] zygone takeover was refused or failed. Not starting the guest."
+    exit 1
+  fi
+  if [ ! -S "${ZYGONE_GUEST}/wayland-0" ]; then
+    echo "[ERR] Zygone Wayland socket missing at ${ZYGONE_GUEST}/wayland-0 after takeover."
+    exit 1
+  fi
+  chmod 777 "$ZYGONE_GUEST" 2>/dev/null || true
+  chmod 666 "${ZYGONE_GUEST}/wayland-0" 2>/dev/null || true
+  echo "[DISPLAY] Zygone takeover accepted; socket at ${ZYGONE_GUEST}/wayland-0"
+
+  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" "${_rootfs}/dev/pts" \
+           "${_rootfs}/dev/shm" "${_rootfs}/run/dbus" "${_rootfs}/run/zygone" \
+           "${_rootfs}/run/user/${_guid}" "${_rootfs}/tmp"
   mount --bind /proc "${_rootfs}/proc" 2>/dev/null || mount -t proc proc "${_rootfs}/proc"
   mount --bind /sys "${_rootfs}/sys" 2>/dev/null || mount -t sysfs sysfs "${_rootfs}/sys"
   mount --bind /dev "${_rootfs}/dev"
@@ -621,24 +850,27 @@ daemon_switch() {
   if [ -d "$ZYGONE_GUEST" ]; then
     mount --bind "$ZYGONE_GUEST" "${_rootfs}/run/zygone"
   fi
-  install_guest_helpers "$_rootfs"
 
-  # Write guest launcher script inside rootfs
-  if [ "$_display" = "drm-kms" ]; then
-    _wlr_backend="drm,libinput"
-    _wayland_env=""
-  else
-    _wlr_backend="wayland"
-    _wayland_env="export WAYLAND_DISPLAY=/run/zygone/wayland-0"
-  fi
+  prepare_guest_ids "$_rootfs" "$_distro"
+  _guid="$(guest_uid_of "$_rootfs" "$_guser")"
+  chown "${_guid}:${_guid}" "${_rootfs}/run/user/${_guid}" 2>/dev/null || true
+  install_guest_helpers "$_rootfs" "$_guser"
+
+  _ghome="$(awk -F: -v u="$_guser" '$1 == u { print $6; exit }' "${_rootfs}/etc/passwd")"
+  [ -n "$_ghome" ] || _ghome="/home/${_guser}"
 
   cat > "${_rootfs}/tmp/oneui-guest-launch.sh" <<EOF
 #!/bin/sh
+export PATH=${GUEST_PATH}
+export HOME=${_ghome}
+export USER=${_guser}
+export LOGNAME=${_guser}
 export XDG_RUNTIME_DIR=/run/user/${_guid}
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Phosh:GNOME
 export XDG_SESSION_DESKTOP=phosh
-export WLR_BACKENDS=${_wlr_backend}
+export WLR_BACKENDS=wayland
+export WAYLAND_DISPLAY=/run/zygone/wayland-0
 export WLR_RENDERER=pixman
 export WLR_NO_HARDWARE_CURSORS=1
 export LIBGL_ALWAYS_SOFTWARE=1
@@ -646,30 +878,27 @@ export GSK_RENDERER=cairo
 export GDK_BACKEND=wayland,x11
 export QT_QPA_PLATFORM=wayland
 export MOZ_ENABLE_WAYLAND=1
-${_wayland_env}
-exec dbus-run-session -- /usr/bin/phoc -E "/usr/libexec/phosh --unlocked"
+unset LD_LIBRARY_PATH LD_PRELOAD
+exec /usr/bin/dbus-run-session -- /usr/bin/phoc -E "/usr/libexec/phosh --unlocked"
 EOF
   chmod 755 "${_rootfs}/tmp/oneui-guest-launch.sh"
 
   echo "[GUEST] Launching real Phosh desktop for ${_distro} as user '${_guser}' (UID ${_guid}) via ${_runtime}..."
   sync_log_to_sdcard "$_log_file"
 
-  # Step 3: Run guest inside selected container runtime
-  if [ "$_runtime" = "systemd-nspawn" ]; then
-    systemd-nspawn -D "$_rootfs" --bind="${ZYGONE_GUEST}:/run/zygone"       /bin/sh -c "dbus-daemon --system --fork 2>/dev/null || true; su - ${_guser} -c /tmp/oneui-guest-launch.sh" 2>&1
-    _rc=$?
-  elif [ "$_runtime" = "chroot-unshare" ]; then
-    unshare --mount chroot "$_rootfs"       /bin/sh -c "dbus-daemon --system --fork 2>/dev/null || true; su - ${_guser} -c /tmp/oneui-guest-launch.sh" 2>&1
-    _rc=$?
-  else
-    chroot "$_rootfs"       /bin/sh -c "dbus-daemon --system --fork 2>/dev/null || true; su - ${_guser} -c /tmp/oneui-guest-launch.sh" 2>&1
-    _rc=$?
-  fi
+  watch_android_return "$_rootfs" &
+  _watch_pid=$!
+
+  # Guest gets a Linux PATH and HOME. Android's PATH would hide dbus-daemon and su.
+  # shellcheck disable=SC2016
+  chroot "$_rootfs" /usr/bin/env -i \
+    PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
+    /bin/sh -c '/usr/bin/dbus-daemon --system --fork >/dev/null 2>&1 || true; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+  _rc=$?
 
   echo "[GUEST] Phosh session exited with code ${_rc} at $(date -Iseconds 2>/dev/null || date)"
   sync_log_to_sdcard "$_log_file"
 }
-
 cmd_switch() {
   _distro="${1:-}"
   case "$_distro" in
@@ -691,9 +920,22 @@ cmd_switch() {
   fi
 
   _display="$(detect_display_backend)"
-  if [ "$_display" = "not-installed" ]; then
+  if [ "$_display" = "zygone-not-installed" ]; then
     warn "Zygone is not installed yet. Installing Zygone now..."
     install_zygone || return 1
+    _display="$(detect_display_backend)"
+  fi
+  if [ "$_display" != "zygone" ]; then
+    err "Zygone check did not pass (display: ${_display}). Refusing to switch so One UI is not left stopped."
+    err "Run: ${ZYGONE_BIN} check"
+    return 1
+  fi
+  if [ -f "${STATE_DIR}/daemon.pid" ]; then
+    _oldpid="$(cat "${STATE_DIR}/daemon.pid" 2>/dev/null || true)"
+    if [ -n "$_oldpid" ] && kill -0 "$_oldpid" 2>/dev/null; then
+      err "A switch is already running (pid ${_oldpid}). Return to One UI first."
+      return 1
+    fi
   fi
 
   ensure_dirs
@@ -705,13 +947,14 @@ cmd_switch() {
   info "One UI will shut down in ~2 seconds. Your terminal will close — this is expected."
   info "Return to One UI anytime:"
   info "  - Hold Volume Down for 5 seconds (Zygone)"
-  info "  - OR hold Volume Up + Volume Down together for 3 seconds"
   info "  - OR run 'back-to-oneui' inside the guest terminal"
   info "  - OR reboot the phone (always boots back to One UI)"
-  info "Diagnostic log will be saved to: ${SDCARD_LOG_DIR}/switch-${_distro}-${_ts}.log"
+  info "Diagnostic log will be saved to: ${MEDIA_LOG_DIR}/switch-${_distro}-${_ts}.log"
   sleep 2
 
-  # Launch completely detached from this terminal so stopping Android/Termux does not kill us
+  # Launch detached in a new session. The daemon then ignores SIGHUP and moves
+  # itself out of the Termux app cgroup so Android killing Termux does not kill it.
+  trap '' HUP
   if command -v setsid >/dev/null 2>&1; then
     _log_out="$_log_file"
     setsid "$SELF_BIN" _daemon-switch "$_distro" "$_log_file" </dev/null >>"$_log_out" 2>&1 &
@@ -729,7 +972,18 @@ cmd_back() {
     info "[DRY-RUN] Would stop guest Phosh, unmount guest rootfs, stop Zygone takeover, and restore One UI."
     return 0
   fi
-  restore_oneui force
+  touch "${STATE_DIR}/return-requested" 2>/dev/null || true
+  _dpid="$(cat "${STATE_DIR}/daemon.pid" 2>/dev/null || true)"
+  if [ -n "$_dpid" ] && kill -0 "$_dpid" 2>/dev/null; then
+    # Let the switch process clean up inside its own mount namespace.
+    kill -TERM "$_dpid" 2>/dev/null || true
+    _w=0
+    while kill -0 "$_dpid" 2>/dev/null && [ "$_w" -lt 20 ]; do
+      sleep 1
+      _w=$(( _w + 1 ))
+    done
+  fi
+  restore_oneui
   ok "One UI restore triggered."
 }
 
@@ -756,7 +1010,7 @@ cmd_status() {
   printf '  Nura 26.12   : %s\n' "$_nura_st"
   printf '  PrismOS 0.4.2: %s\n' "$_prism_st"
   printf '  Logs (data)  : %s\n' "$DATA_LOG_DIR"
-  printf '  Logs (One UI): %s\n' "$SDCARD_LOG_DIR"
+  printf '  Logs (One UI): %s\n' "$MEDIA_LOG_DIR"
   printf '  Display Devs : '
   _devs=""
   for _dev in /dev/fb* /dev/graphics/fb* /dev/dri/*; do [ -e "$_dev" ] && _devs="$_devs $_dev"; done
@@ -766,7 +1020,7 @@ cmd_status() {
 
 get_logs_bytes() {
   _total=0
-  for _dir in "$DATA_LOG_DIR" "$SDCARD_LOG_DIR"; do
+  for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
     if [ -d "$_dir" ]; then
       for _f in "$_dir"/switch-*.log; do
         if [ -f "$_f" ]; then
@@ -781,7 +1035,7 @@ get_logs_bytes() {
 
 get_logs_count() {
   _cnt=0
-  for _dir in "$DATA_LOG_DIR" "$SDCARD_LOG_DIR"; do
+  for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
     if [ -d "$_dir" ]; then
       for _f in "$_dir"/switch-*.log; do
         [ -f "$_f" ] && _cnt=$(( _cnt + 1 ))
@@ -815,7 +1069,7 @@ cmd_clear_logs() {
   printf 'Switcher logs found: %s file(s), totaling %s\n' "$_cnt" "$_human"
   printf 'Locations (switcher logs ONLY — One UI logs are never touched):\n'
   printf '  - %s/switch-*.log\n' "$DATA_LOG_DIR"
-  printf '  - %s/switch-*.log\n' "$SDCARD_LOG_DIR"
+  printf '  - %s/switch-*.log\n' "$MEDIA_LOG_DIR"
 
   if [ "$ASSUME_YES" -ne 1 ]; then
     read_tty "Delete all switcher logs and free $_human? [y/N]: " || return 1
@@ -833,7 +1087,7 @@ cmd_clear_logs() {
     return 0
   fi
 
-  for _dir in "$DATA_LOG_DIR" "$SDCARD_LOG_DIR"; do
+  for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
     if [ -d "$_dir" ]; then
       for _f in "$_dir"/switch-*.log; do
         [ -f "$_f" ] && rm -f "$_f"
@@ -851,7 +1105,16 @@ cmd_logs() {
       return $?
       ;;
     latest)
-      _latest="$(find "$DATA_LOG_DIR" "$SDCARD_LOG_DIR" -maxdepth 1 -type f -name 'switch-*.log' 2>/dev/null | sort | tail -n 1)"
+      _latest=""
+      for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
+        [ -d "$_dir" ] || continue
+        for _f in "$_dir"/switch-*.log; do
+          [ -f "$_f" ] || continue
+          _latest="${_latest}${_f}
+"
+        done
+      done
+      _latest="$(printf '%s' "$_latest" | sort | tail -n 1)"
       if [ -z "$_latest" ]; then
         info "No switcher logs recorded yet."
         return 0
@@ -862,7 +1125,7 @@ cmd_logs() {
       ;;
     list|*)
       printf '%s=== Switcher Diagnostic Logs ===%s\n' "$C_BOLD" "$C_RESET"
-      printf 'One UI accessible folder: %s\n\n' "$SDCARD_LOG_DIR"
+      printf 'One UI accessible folder: %s\n\n' "$MEDIA_LOG_DIR"
       _found=0
       for _f in "$DATA_LOG_DIR"/switch-*.log; do
         if [ -f "$_f" ]; then
@@ -886,8 +1149,9 @@ cmd_remove() {
         info "[DRY-RUN] Would remove ${ROOTFS_DIR}/${_target}"
         return 0
       fi
-      unmount_guest "${ROOTFS_DIR}/${_target}"
-      rm -rf "${ROOTFS_DIR:?}/${_target:?}"
+      if ! safe_rm_rootfs "${ROOTFS_DIR}/${_target}"; then
+        return 1
+      fi
       ok "Removed ${_target} rootfs."
       ;;
     all)
@@ -895,10 +1159,12 @@ cmd_remove() {
         info "[DRY-RUN] Would remove all distros, Zygone, and switcher files."
         return 0
       fi
-      unmount_guest "${ROOTFS_DIR}/nura"
-      unmount_guest "${ROOTFS_DIR}/prismos"
+      if ! safe_rm_rootfs "${ROOTFS_DIR}/nura" || ! safe_rm_rootfs "${ROOTFS_DIR}/prismos"; then
+        err "Uninstall stopped because a guest filesystem is still mounted."
+        return 1
+      fi
       if [ -x "$ZYGONE_BIN" ]; then "$ZYGONE_BIN" stop 2>/dev/null || true; fi
-      rm -rf "$BASE_DIR" "$ZYGONE_DIR" /data/local/bin/oneui-switcher /data/data/com.termux/files/usr/bin/oneui-switcher
+      rm -rf "$BASE_DIR" "$ZYGONE_DIR" /data/local/bin/oneui-switcher "${TERMUX_BIN}/oneui-switcher"
       ok "Uninstalled One UI Linux Switcher and all guest rootfses. One UI was never modified."
       ;;
     *)
@@ -929,7 +1195,7 @@ draw_cui() {
     printf '  Device  : %s (%s, kernel %s)\n' "$_model" "$_arch" "$_kern"
     printf '  Runtime : %s   |   Display: %s\n' "$_rt" "$_disp"
     printf '  Nura    : %s   |   PrismOS: %s\n' "$_nura_badge" "$_prism_badge"
-    printf '  Logs    : %s file(s), %s (in /sdcard/Download/oneui-switcher-logs)\n' "$_log_cnt" "$_log_sz"
+    printf '  Logs    : %s file(s), %s (in /data/media/0/Download/oneui-switcher-logs)\n' "$_log_cnt" "$_log_sz"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
     printf '  %s1)%s Install Nura v26.12         (Alpine/systemd + Phosh, 816 MB)\n' "$C_BOLD" "$C_RESET"
     printf '  %s2)%s Install PrismOS 0.4.2       (Debian 13 + Phosh, 279 MB)\n' "$C_BOLD" "$C_RESET"
@@ -942,7 +1208,7 @@ draw_cui() {
     printf '  %s9)%s Remove Distro / Uninstall   (remove)\n' "$C_RED" "$C_RESET"
     printf '  %s0)%s Exit\n' "$C_DIM" "$C_RESET"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-    printf '  %sReturn keys:%s Vol-Down 5s | Vol-Up+Down 3s | back-to-oneui\n\n' "$C_DIM" "$C_RESET"
+    printf '  %sReturn keys:%s Vol-Down 5s | back-to-oneui\n\n' "$C_DIM" "$C_RESET"
 
     read_tty "Select an option [0-9]: " || break
     _choice="$TTY_REPLY"
