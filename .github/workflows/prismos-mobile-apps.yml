@@ -21,6 +21,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
+      - name: Install patchelf & fetch real upstream Android aarch64 QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf
+          python3 tools/fetch-android-qemu.py
       - name: Build arm64 PrismOS binaries
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o android-app/app/src/main/jniLibs/arm64-v8a/libprism_adblockd.so ./cmd/vesper-adblockd
@@ -29,14 +34,14 @@ jobs:
         working-directory: android-app
         run: |
           gradle assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../PrismOS-0.2.0-arm64.apk
-          sha256sum ../PrismOS-0.2.0-arm64.apk > ../PrismOS-0.2.0-arm64.apk.sha256
+          cp app/build/outputs/apk/debug/app-debug.apk ../PrismOS-0.4.0-arm64.apk
+          sha256sum ../PrismOS-0.4.0-arm64.apk > ../PrismOS-0.4.0-arm64.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: prismos-android-apk
           path: |
-            PrismOS-0.2.0-arm64.apk
-            PrismOS-0.2.0-arm64.apk.sha256
+            PrismOS-0.4.0-arm64.apk
+            PrismOS-0.4.0-arm64.apk.sha256
 
   build-ios-ipa:
     runs-on: macos-15
@@ -52,11 +57,11 @@ jobs:
             -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/PrismOS.app Payload/
-          zip -r ../PrismOS-0.2.0-unsigned.ipa Payload
-          sha256sum ../PrismOS-0.2.0-unsigned.ipa > ../PrismOS-0.2.0-unsigned.ipa.sha256
+          zip -r ../PrismOS-0.4.0-unsigned.ipa Payload
+          sha256sum ../PrismOS-0.4.0-unsigned.ipa > ../PrismOS-0.4.0-unsigned.ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: prismos-ios-ipa
           path: |
-            PrismOS-0.2.0-unsigned.ipa
-            PrismOS-0.2.0-unsigned.ipa.sha256
+            PrismOS-0.4.0-unsigned.ipa
+            PrismOS-0.4.0-unsigned.ipa.sha256

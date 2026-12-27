@@ -23,12 +23,19 @@ import java.util.zip.ZipFile;
 public class MainActivity extends Activity {
     private static final int VPN_REQUEST_CODE = 1001;
 
-    private TextView statusView;
+    private TextView vmStatusView;
+    private Button vmActionBtn;
+    private Button ramCycleBtn;
+    private TextView vpnStatusView;
     private TextView statsView;
     private TextView logView;
     private Button toggleVpnBtn;
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
+    private final int[] ramChoices = {1024, 1280, 1536};
+    private int ramIndex = 1; // 1280 MB default (tuned for 4 GB phones like Galaxy A22)
+    private volatile boolean downloading = false;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable statsTicker = new Runnable() {
         @Override
         public void run() {
@@ -44,39 +51,61 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0D1117"));
-        root.setPadding(40, 64, 40, 40);
+        root.setPadding(36, 56, 36, 36);
 
         TextView title = new TextView(this);
-        title.setText("PrismOS v0.2.0");
+        title.setText("PrismOS v0.4.0");
         title.setTextColor(Color.WHITE);
         title.setTextSize(26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Real Non-Root Android VpnService DNS AdBlocker");
+        sub.setText("Real ARM64 QEMU Full-System VM (Phosh) + Non-Root DNS AdBlock");
         sub.setTextColor(Color.parseColor("#8B949E"));
-        sub.setTextSize(14);
-        sub.setPadding(0, 6, 0, 28);
+        sub.setTextSize(13);
+        sub.setPadding(0, 4, 0, 22);
         root.addView(sub);
 
-        statusView = new TextView(this);
-        statusView.setTextSize(16);
-        statusView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusView.setPadding(24, 20, 24, 20);
-        statusView.setBackgroundColor(Color.parseColor("#161B22"));
-        root.addView(statusView);
+        // --- VM Section ---
+        vmStatusView = new TextView(this);
+        vmStatusView.setTextSize(15);
+        vmStatusView.setTypeface(Typeface.DEFAULT_BOLD);
+        vmStatusView.setPadding(22, 18, 22, 18);
+        vmStatusView.setBackgroundColor(Color.parseColor("#161B22"));
+        root.addView(vmStatusView);
+
+        vmActionBtn = new Button(this);
+        vmActionBtn.setTextSize(16);
+        vmActionBtn.setOnClickListener(v -> onVmActionClick());
+        root.addView(vmActionBtn);
+
+        ramCycleBtn = new Button(this);
+        ramCycleBtn.setTextSize(13);
+        ramCycleBtn.setOnClickListener(v -> {
+            ramIndex = (ramIndex + 1) % ramChoices.length;
+            refreshUi();
+        });
+        root.addView(ramCycleBtn);
+
+        // --- VPN Section ---
+        vpnStatusView = new TextView(this);
+        vpnStatusView.setTextSize(15);
+        vpnStatusView.setTypeface(Typeface.DEFAULT_BOLD);
+        vpnStatusView.setPadding(22, 18, 22, 12);
+        vpnStatusView.setBackgroundColor(Color.parseColor("#161B22"));
+        root.addView(vpnStatusView);
 
         statsView = new TextView(this);
         statsView.setTextColor(Color.parseColor("#C9D1D9"));
-        statsView.setTextSize(14);
+        statsView.setTextSize(13);
         statsView.setTypeface(Typeface.MONOSPACE);
-        statsView.setPadding(24, 20, 24, 24);
+        statsView.setPadding(22, 6, 22, 18);
         statsView.setBackgroundColor(Color.parseColor("#161B22"));
         root.addView(statsView);
 
         toggleVpnBtn = new Button(this);
-        toggleVpnBtn.setTextSize(16);
+        toggleVpnBtn.setTextSize(15);
         toggleVpnBtn.setOnClickListener(v -> {
             if (PrismVpnService.running.get()) {
                 stopVpn();
@@ -95,15 +124,70 @@ public class MainActivity extends Activity {
         logView.setTextColor(Color.parseColor("#58A6FF"));
         logView.setTextSize(12);
         logView.setTypeface(Typeface.MONOSPACE);
-        logView.setPadding(0, 20, 0, 0);
+        logView.setPadding(0, 16, 0, 0);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(logView);
         root.addView(scroll);
 
         setContentView(root);
-        log("PrismOS v0.2.0 ready. Tap Start AdBlock VPN to filter DNS system-wide without root.");
+        log("PrismOS v0.4.0 ready. Bundled upstream QEMU 11.1.4 (aarch64) — no root or KVM needed.");
         refreshUi();
+    }
+
+    private void onVmActionClick() {
+        if (downloading) return;
+        if (PrismVmService.running.get()) {
+            startActivity(new Intent(this, VmActivity.class));
+            return;
+        }
+        if (!VmImageManager.isImageReady(this)) {
+            startImageDownload();
+            return;
+        }
+        int ramMb = ramChoices[ramIndex];
+        Intent i = new Intent(this, PrismVmService.class);
+        i.setAction(PrismVmService.ACTION_START);
+        i.putExtra(PrismVmService.EXTRA_RAM_MB, ramMb);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(i);
+        } else {
+            startService(i);
+        }
+        log("[VM] Starting PrismOS ARM64 VM (" + ramMb + " MB RAM, virtio-gpu 540x960)...");
+        startActivity(new Intent(this, VmActivity.class));
+    }
+
+    private void startImageDownload() {
+        downloading = true;
+        vmActionBtn.setEnabled(false);
+        log("[VM] Downloading ARM64 guest image (~381 MB) from GitHub release prismos-v0.4.0...");
+        new Thread(() -> {
+            try {
+                VmImageManager.downloadAndInstall(this, (stage, done, total) -> uiHandler.post(() -> {
+                    if (total > 0) {
+                        int pct = (int) Math.min(100, (done * 100L) / total);
+                        vmStatusView.setText(String.format("%s %d%% (%.1f / %.1f MB)",
+                                stage, pct, done / 1048576.0, total / 1048576.0));
+                    } else {
+                        vmStatusView.setText(stage);
+                    }
+                }));
+                uiHandler.post(() -> {
+                    downloading = false;
+                    vmActionBtn.setEnabled(true);
+                    log("[OK] ARM64 guest image downloaded, SHA-256 verified, and extracted!");
+                    refreshUi();
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    downloading = false;
+                    vmActionBtn.setEnabled(true);
+                    log("[ERR] Image download failed: " + e.getMessage());
+                    refreshUi();
+                });
+            }
+        }, "PrismImageDownload").start();
     }
 
     @Override
@@ -138,7 +222,7 @@ public class MainActivity extends Activity {
             } else {
                 startService(i);
             }
-            log("[OK] Starting PrismOS local VpnService DNS sinkhole (upstream: 1.1.1.1 / 9.9.9.9)");
+            log("[OK] Starting PrismOS local VpnService DNS sinkhole.");
             refreshUi();
         } else if (requestCode == VPN_REQUEST_CODE) {
             log("[WARN] VPN permission denied by user.");
@@ -154,18 +238,36 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUi() {
+        if (!downloading) {
+            boolean vmRunning = PrismVmService.running.get();
+            boolean imgReady = VmImageManager.isImageReady(this);
+            if (vmRunning) {
+                vmStatusView.setText("VM STATUS: RUNNING (Tap to open Phosh display)");
+                vmStatusView.setTextColor(Color.parseColor("#3FB950"));
+                vmActionBtn.setText("Open PrismOS VM Display");
+            } else if (imgReady) {
+                vmStatusView.setText("VM STATUS: READY (ARM64 Phosh image verified)");
+                vmStatusView.setTextColor(Color.parseColor("#58A6FF"));
+                vmActionBtn.setText("Boot PrismOS ARM64 VM");
+            } else {
+                vmStatusView.setText("VM STATUS: Guest image not downloaded (~381 MB)");
+                vmStatusView.setTextColor(Color.parseColor("#D29922"));
+                vmActionBtn.setText("Download PrismOS ARM64 Image (381 MB)");
+            }
+        }
+        ramCycleBtn.setText("Guest RAM: " + ramChoices[ramIndex] + " MB (tap to change)");
+
         boolean active = PrismVpnService.running.get();
-        statusView.setText(active ? "STATUS: PROTECTED (VPN Active)" : "STATUS: STOPPED");
-        statusView.setTextColor(Color.parseColor(active ? "#3FB950" : "#F85149"));
+        vpnStatusView.setText(active ? "ADBLOCK VPN: PROTECTED" : "ADBLOCK VPN: STOPPED");
+        vpnStatusView.setTextColor(Color.parseColor(active ? "#3FB950" : "#F85149"));
         toggleVpnBtn.setText(active ? "Stop AdBlock VPN" : "Start AdBlock VPN");
 
         String last = PrismVpnService.lastBlockedDomain;
         statsView.setText(
-                "Blocklist Rules : " + PrismVpnService.rulesLoaded.get() + "\n" +
-                "Total Queries   : " + PrismVpnService.totalQueries.get() + "\n" +
-                "Blocked Ads     : " + PrismVpnService.blockedQueries.get() + "\n" +
-                "Allowed Queries : " + PrismVpnService.allowedQueries.get() + "\n" +
-                "Last Blocked    : " + (last.isEmpty() ? "(none yet)" : last)
+                "Rules: " + PrismVpnService.rulesLoaded.get() +
+                " | Queries: " + PrismVpnService.totalQueries.get() +
+                " | Blocked: " + PrismVpnService.blockedQueries.get() + "\n" +
+                "Last Blocked: " + (last.isEmpty() ? "(none yet)" : last)
         );
     }
 
