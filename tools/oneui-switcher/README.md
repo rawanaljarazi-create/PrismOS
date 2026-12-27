@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.1.4 (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.2.0 (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh | su -c sh
+curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -56,6 +56,15 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 - The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
 - During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
+
+## 0.2.0 fixes
+
+- **Phosh home bar / app launch fix**: `phoc` now runs with `-S` and a session wrapper that calls `dbus-update-activation-environment WAYLAND_DISPLAY ...` after `phoc` opens its nested Wayland socket. Previously `dbus-daemon` inherited `WAYLAND_DISPLAY=/run/zygone/wayland-0`, so DBus-activated apps connected directly to Zygone and covered Phosh (hiding the home bar until Ctrl+Q).
+- **Short Termux commands**: Installer creates `nura` (`switch nura`), `prism` (`switch prismos`), and `switcher` (full TUI menu with real PTY) in `/data/data/com.termux/files/usr/bin/` as `su -c` wrappers without modifying `~/.bashrc` (coexists with any existing `nura` alias).
+- **Stale switch PID fix**: Verifies `/proc/<pid>/cmdline` for `oneui-switcher`, loops TERM+KILL in the return watcher, bounds `zygone stop` timeouts, stops guest daemons before unmounting, and automatically cleans up a lingering switch when Android UI is already back.
+- **Guest daemons**: Fixes `dbus-daemon-launch-helper` permissions and starts `udevd`, `polkitd`, `upowerd` (battery from `/sys/class/power_supply`), `wpa_supplicant` + `NetworkManager` (Wi-Fi + Hotspot AP/shared mode + IPv4 forwarding), `ModemManager`, `bluetoothd`, `geoclue`, and `iio-sensor-proxy` directly inside the guest. On PrismOS, missing daemon packages are installed via `apt-get` before takeover while Android networking is still up.
+- **Notifications**: With DBus activation environment fixed, Phosh owns `org.freedesktop.Notifications` on the session bus.
+- **Hardware limits on stock Android 17 / Exynos 1380 (Galaxy A35)**: Optional `/dev/rfkill`, `/dev/uhid`, `/dev/iio:device*`, `/dev/video*`, `/dev/media0`, and `/dev/dri/*` nodes are exposed if present on host. Built-in Samsung Shannon cellular modem, Android HAL Bluetooth (if no `hci0`), Android Sensor Hub gyro (if no `iio:device*`), and Exynos IS cameras (no standard V4L2/v4l2loopback on stock kernel) cannot be driven directly by standard Linux daemons without Android HAL bridges or a custom kernel.
 
 ## 0.1.4 fixes
 

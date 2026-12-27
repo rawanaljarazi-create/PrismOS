@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.1.4"
+VERSION="0.2.0"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -153,6 +153,49 @@ ensure_dirs() {
   done
 }
 
+install_termux_shortcuts() {
+  # Install short Termux wrapper commands (nura, prism, switcher) that call su.
+  # Termux cannot execute /data/local directly, and wrapper scripts in Termux's
+  # usr/bin work in all shells while coexisting cleanly with any ~/.bashrc alias.
+  local _towner _f
+  [ -d "$TERMUX_BIN" ] || return 0
+  _towner="$(stat -c '%u:%g' "$TERMUX_BIN" 2>/dev/null || true)"
+
+  cat > "${TERMUX_BIN}/nura" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch nura'
+EOF
+
+  cat > "${TERMUX_BIN}/prism" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch prismos'
+EOF
+
+  cat > "${TERMUX_BIN}/switcher" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+if [ "$#" -eq 0 ]; then
+  exec su -c '/data/local/oneui-switcher/bin/oneui-switcher'
+fi
+_args=""
+for _a in "$@"; do
+  _q="$(printf '%s' "$_a" | sed "s/'/'\\''/g")"
+  _args="${_args} '${_q}'"
+done
+exec su -c "/data/local/oneui-switcher/bin/oneui-switcher${_args}"
+EOF
+
+  # Replace legacy symlink with a working su wrapper for Termux too.
+  rm -f "${TERMUX_BIN}/oneui-switcher"
+  cp "${TERMUX_BIN}/switcher" "${TERMUX_BIN}/oneui-switcher"
+
+  for _f in nura prism switcher oneui-switcher; do
+    chmod 755 "${TERMUX_BIN}/${_f}" 2>/dev/null || true
+    if [ -n "$_towner" ]; then
+      chown "$_towner" "${TERMUX_BIN}/${_f}" 2>/dev/null || true
+    fi
+  done
+}
+
 self_install() {
   local _self
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
@@ -186,9 +229,7 @@ self_install() {
   if [ -x "$SELF_BIN" ]; then
     mkdir -p /data/local/bin 2>/dev/null || true
     ln -sf "$SELF_BIN" /data/local/bin/oneui-switcher 2>/dev/null || true
-    if [ -d "$TERMUX_BIN" ]; then
-      ln -sf "$SELF_BIN" "${TERMUX_BIN}/oneui-switcher" 2>/dev/null || true
-    fi
+    install_termux_shortcuts
   fi
 }
 
@@ -791,21 +832,76 @@ escape_app_cgroup() {
 }
 
 android_ui_running() {
-  pidof zygote >/dev/null 2>&1 || pidof zygote64 >/dev/null 2>&1 || pidof system_server >/dev/null 2>&1
+  pidof zygote >/dev/null 2>&1 \
+    || pidof zygote64 >/dev/null 2>&1 \
+    || pidof system_server >/dev/null 2>&1 \
+    || [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ]
+}
+
+is_switcher_pid() {
+  local _pid="$1" _cmd
+  [ -n "$_pid" ] || return 1
+  kill -0 "$_pid" 2>/dev/null || return 1
+  [ -r "/proc/${_pid}/cmdline" ] || return 1
+  _cmd="$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null || true)"
+  case "$_cmd" in
+    *oneui-switcher*) return 0 ;;
+  esac
+  return 1
+}
+
+stop_guest_daemons() {
+  # Stop daemons spawned inside guest rootfs so they do not hold mounts open
+  # or fight Android's netd/wpa_supplicant when One UI comes back.
+  local _rf _pid _p _root
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+    if [ -f "${_rf}/run/oneui-daemons.pids" ]; then
+      while IFS= read -r _pid; do
+        [ -n "$_pid" ] || continue
+        kill -TERM "$_pid" 2>/dev/null || true
+      done < "${_rf}/run/oneui-daemons.pids"
+      rm -f "${_rf}/run/oneui-daemons.pids"
+    fi
+  done
+  for _p in /proc/[0-9]*; do
+    _pid="${_p#/proc/}"
+    [ "$_pid" = "$$" ] && continue
+    [ "$_pid" = "$PPID" ] && continue
+    _root="$(readlink "${_p}/root" 2>/dev/null || true)"
+    case "$_root" in
+      "${ROOTFS_DIR}/"*)
+        kill -TERM "$_pid" 2>/dev/null || true
+        ;;
+    esac
+  done
+  sleep 1
+  for _p in /proc/[0-9]*; do
+    _pid="${_p#/proc/}"
+    [ "$_pid" = "$$" ] && continue
+    [ "$_pid" = "$PPID" ] && continue
+    _root="$(readlink "${_p}/root" 2>/dev/null || true)"
+    case "$_root" in
+      "${ROOTFS_DIR}/"*)
+        kill -KILL "$_pid" 2>/dev/null || true
+        ;;
+    esac
+  done
 }
 
 watch_android_return() {
-  local _rootfs _seen_down
-  # If Zygone ends the takeover (Volume Down held 5 s, Zygone menu, or the
-  # desktop disconnects), Android's UI comes back while the guest may still
-  # run. Detect that and stop the guest so cleanup and unmounts happen.
-  # This does not read input devices, so it cannot interfere with Zygone.
+  local _rootfs _seen_down _k
   _rootfs="$1"
   _seen_down=0
   while :; do
     if [ -f "${_rootfs}/run/oneui-switcher-return" ] || [ -f "${STATE_DIR}/return-requested" ]; then
       echo "[WATCH] Return to One UI requested."
-      kill_guest_desktops TERM
+      _k=0
+      while [ "$_k" -lt 4 ]; do
+        kill_guest_desktops TERM
+        sleep 2
+        kill_guest_desktops KILL
+        _k=$(( _k + 1 ))
+      done
       return 0
     fi
     if android_ui_running; then
@@ -813,7 +909,13 @@ watch_android_return() {
         sleep 2
         if android_ui_running; then
           echo "[WATCH] Android UI is running again; stopping the guest."
-          kill_guest_desktops TERM
+          _k=0
+          while [ "$_k" -lt 4 ]; do
+            kill_guest_desktops TERM
+            sleep 2
+            kill_guest_desktops KILL
+            _k=$(( _k + 1 ))
+          done
           return 0
         fi
       fi
@@ -856,20 +958,27 @@ restore_oneui() {
   if [ "$RESTORED_ONCE" -eq 1 ]; then
     return 0
   fi
-  # Ignore termination while restoring. Mark complete only at the end so a
-  # later cleanup can finish if this attempt is interrupted.
   trap '' TERM INT
   echo "[RESTORE] Restoring One UI at $(date -Iseconds 2>/dev/null || date)..."
   kill_guest_desktops TERM
+  stop_guest_daemons
   sleep 1
   kill_guest_desktops KILL
 
   unmount_guest "${ROOTFS_DIR}/nura" || echo "[RESTORE] WARNING: nura mounts remain"
   unmount_guest "${ROOTFS_DIR}/prismos" || echo "[RESTORE] WARNING: prismos mounts remain"
 
-  # zygone stop ends the takeover and brings netd and Android's UI back.
+  # Bound zygone stop so a lingering daemon never hangs restore for 200 s.
   if [ -x "$ZYGONE_BIN" ]; then
-    "$ZYGONE_BIN" stop 2>&1 || true
+    if command -v timeout >/dev/null 2>&1; then
+      if android_ui_running; then
+        timeout 10 "$ZYGONE_BIN" stop 2>&1 || true
+      else
+        timeout 25 "$ZYGONE_BIN" stop 2>&1 || true
+      fi
+    else
+      "$ZYGONE_BIN" stop 2>&1 || true
+    fi
   fi
 
   sleep 2
@@ -1042,7 +1151,7 @@ setup_guest_dev() {
     return 0
   fi
   mkdir -p "${_rf}/dev/pts" "${_rf}/dev/shm"
-  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem uinput; do
+  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem uinput rfkill uhid; do
     make_guest_node "$_rf" "$_n" || true
   done
   ln -sf /proc/self/fd "${_rf}/dev/fd"
@@ -1068,6 +1177,16 @@ setup_guest_dev() {
       rm -f "${_rf}/dev/${_n}"
     fi
   done
+  # Optional sensor/camera/GPU nodes if exposed on host kernel (non-fatal)
+  for _n in iio:device0 iio:device1 iio:device2 iio:device3 video0 video1 video2 video3 media0; do
+    [ -c "/dev/${_n}" ] && make_guest_node "$_rf" "$_n" || true
+  done
+  if [ -d /dev/dri ]; then
+    mkdir -p "${_rf}/dev/dri"
+    for _n in card0 renderD128; do
+      [ -c "/dev/dri/${_n}" ] && make_guest_node "$_rf" "dri/${_n}" || true
+    done
+  fi
   if ! guest_dev_ok "$_rf" "$_user"; then
     fallback_bind_host_dev "$_rf" || return 1
   fi
@@ -1082,7 +1201,7 @@ setup_guest_dev() {
 }
 
 prepare_guest_dbus() {
-  local _rf="$1"
+  local _rf="$1" _mgid _h
   mkdir -p "${_rf}/run/dbus" "${_rf}/var/lib/dbus"
   rm -f "${_rf}/run/dbus/pid" "${_rf}/run/dbus/dbus.pid" "${_rf}/run/dbus/system_bus_socket"
   chown 0:0 "${_rf}/run/dbus" 2>/dev/null || true
@@ -1096,9 +1215,195 @@ prepare_guest_dbus() {
       cp "${_rf}/etc/machine-id" "${_rf}/var/lib/dbus/machine-id" 2>/dev/null || true
     fi
   fi
-  if ! grep -q '^messagebus:' "${_rf}/etc/passwd" 2>/dev/null; then
-    echo "[DBUS] guest has no messagebus user; system bus may fail"
+  _mgid="$(awk -F: '$1 == "messagebus" { print $3; exit }' "${_rf}/etc/group" 2>/dev/null || true)"
+  if [ -n "$_mgid" ]; then
+    for _h in "${_rf}/usr/libexec/dbus-daemon-launch-helper" "${_rf}/usr/lib/dbus-1.0/dbus-daemon-launch-helper"; do
+      if [ -f "$_h" ]; then
+        chown "0:${_mgid}" "$_h" 2>/dev/null || true
+        chmod 4750 "$_h" 2>/dev/null || true
+      fi
+    done
+  else
+    echo "[DBUS] guest has no messagebus group; system bus activation may fail"
   fi
+}
+
+ensure_guest_packages() {
+  # Install missing core hardware/network daemons while Android networking is
+  # still up (before Zygone takeover). Non-fatal if offline.
+  local _rf="$1" _distro="$2" _stamp _need=0 _b
+  _stamp="${_rf}/var/lib/oneui-switcher-pkgs-0.2.0"
+  [ -f "$_stamp" ] && return 0
+  if [ "$_distro" = "prismos" ] && [ -x "${_rf}/usr/bin/apt-get" ]; then
+    for _b in NetworkManager wpa_supplicant bluetoothd ModemManager geoclue iio-sensor-proxy; do
+      if [ ! -x "${_rf}/usr/sbin/${_b}" ] && [ ! -x "${_rf}/usr/bin/${_b}" ] \
+         && [ ! -x "${_rf}/usr/libexec/${_b}" ] && [ ! -x "${_rf}/usr/lib/bluetooth/${_b}" ] \
+         && [ ! -x "${_rf}/usr/libexec/bluetooth/${_b}" ]; then
+        _need=1
+        break
+      fi
+    done
+    if [ "$_need" -eq 1 ]; then
+      echo "[PKGS] Installing missing PrismOS daemons while Android network is up..."
+      if [ ! -s "${_rf}/etc/resolv.conf" ]; then
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rf}/etc/resolv.conf"
+      fi
+      if chroot "$_rf" /usr/bin/env -i PATH="$GUEST_PATH" HOME=/root DEBIAN_FRONTEND=noninteractive \
+          /bin/sh -c 'apt-get update -qq && apt-get install -y --no-install-recommends network-manager wpasupplicant dnsmasq-base modemmanager bluez upower geoclue-2.0 iio-sensor-proxy dconf-service dconf-cli libnotify-bin rfkill' 2>&1; then
+        mkdir -p "${_rf}/var/lib"
+        touch "$_stamp"
+        echo "[PKGS] PrismOS daemon packages installed."
+      else
+        echo "[PKGS] WARNING: Could not install PrismOS packages (offline or apt error); continuing."
+      fi
+    else
+      mkdir -p "${_rf}/var/lib"
+      touch "$_stamp"
+    fi
+  else
+    mkdir -p "${_rf}/var/lib"
+    touch "$_stamp"
+  fi
+}
+
+configure_guest_services() {
+  local _rf="$1"
+  mkdir -p "${_rf}/etc/NetworkManager/conf.d" "${_rf}/etc/NetworkManager/system-connections" \
+           "${_rf}/run/NetworkManager" "${_rf}/run/wpa_supplicant" "${_rf}/var/lib/NetworkManager" \
+           "${_rf}/var/lib/upower" "${_rf}/var/lib/bluetooth"
+  cat > "${_rf}/etc/NetworkManager/conf.d/99-oneui-switcher.conf" <<'EOF'
+[main]
+dhcp=internal
+dns=default
+
+[device]
+wifi.scan-rand-mac-address=no
+
+[keyfile]
+unmanaged-devices=none
+EOF
+
+  if [ -f "${_rf}/etc/geoclue/geoclue.conf" ]; then
+    if ! grep -q '^\[phosh\]' "${_rf}/etc/geoclue/geoclue.conf" 2>/dev/null; then
+      cat >> "${_rf}/etc/geoclue/geoclue.conf" <<'EOF'
+
+[phosh]
+allowed=true
+system=true
+users=
+
+[org.gnome.Maps]
+allowed=true
+system=false
+users=
+EOF
+    fi
+  fi
+
+  cat > "${_rf}/tmp/oneui-start-daemons.sh" <<'EOF'
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/tmp/oneui-daemons.log
+PIDS=/run/oneui-daemons.pids
+: > "$LOG"
+: > "$PIDS"
+
+start_bg() {
+  _name="$1"; shift
+  if [ -x "$1" ]; then
+    echo "[DAEMON] starting ${_name}: $*" >> "$LOG"
+    "$@" >> "$LOG" 2>&1 &
+    echo "$!" >> "$PIDS"
+  else
+    echo "[DAEMON] ${_name} not installed ($1)" >> "$LOG"
+  fi
+}
+
+echo "[DBUS] starting system bus"
+/usr/bin/dbus-daemon --system --fork >> "$LOG" 2>&1 || echo "[DBUS] system bus failed"
+sleep 1
+
+for _u in /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd /sbin/udevd /usr/bin/udevd; do
+  if [ -x "$_u" ]; then
+    start_bg udevd "$_u" --daemon
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm trigger --subsystem-match=net --subsystem-match=power_supply --subsystem-match=rfkill --subsystem-match=bluetooth --subsystem-match=iio >> "$LOG" 2>&1 || true
+    fi
+    break
+  fi
+done
+
+if command -v rfkill >/dev/null 2>&1; then
+  rfkill unblock all >> "$LOG" 2>&1 || true
+fi
+
+if [ -w /proc/sys/net/ipv4/ip_forward ]; then
+  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+fi
+
+for _pk in /usr/lib/polkit-1/polkitd /usr/libexec/polkitd /usr/lib/polkit-1/polkitd; do
+  if [ -x "$_pk" ]; then
+    start_bg polkitd "$_pk" --no-debug
+    sleep 1
+    break
+  fi
+done
+
+for _up in /usr/libexec/upowerd /usr/lib/upower/upowerd; do
+  if [ -x "$_up" ]; then
+    start_bg upowerd "$_up"
+    break
+  fi
+done
+
+for _wp in /usr/sbin/wpa_supplicant /sbin/wpa_supplicant /usr/bin/wpa_supplicant; do
+  if [ -x "$_wp" ]; then
+    rm -rf /run/wpa_supplicant
+    mkdir -p /run/wpa_supplicant
+    start_bg wpa_supplicant "$_wp" -u -s -O /run/wpa_supplicant
+    break
+  fi
+done
+sleep 1
+
+for _nm in /usr/sbin/NetworkManager /usr/bin/NetworkManager; do
+  if [ -x "$_nm" ]; then
+    start_bg NetworkManager "$_nm" --no-daemon
+    break
+  fi
+done
+
+for _mm in /usr/sbin/ModemManager /usr/bin/ModemManager; do
+  if [ -x "$_mm" ]; then
+    start_bg ModemManager "$_mm"
+    break
+  fi
+done
+
+for _bt in /usr/lib/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/sbin/bluetoothd; do
+  if [ -x "$_bt" ]; then
+    start_bg bluetoothd "$_bt" -n
+    break
+  fi
+done
+
+for _gc in /usr/libexec/geoclue /usr/lib/geoclue-2.0/geoclue; do
+  if [ -x "$_gc" ]; then
+    start_bg geoclue "$_gc"
+    break
+  fi
+done
+
+for _iio in /usr/libexec/iio-sensor-proxy /usr/sbin/iio-sensor-proxy; do
+  if [ -x "$_iio" ]; then
+    start_bg iio-sensor-proxy "$_iio"
+    break
+  fi
+done
+
+echo "[DAEMON] guest services started" >> "$LOG"
+EOF
+  chmod 755 "${_rf}/tmp/oneui-start-daemons.sh"
 }
 
 daemon_cleanup() {
@@ -1190,6 +1495,7 @@ daemon_switch() {
     DAEMON_TOOK_OVER=0
     exit 1
   fi
+  ensure_guest_packages "$_rootfs" "$_distro"
 
   echo "[DISPLAY] Starting Zygone daemon..."
   if ! "$ZYGONE_BIN" daemon 2>&1; then
@@ -1215,7 +1521,13 @@ daemon_switch() {
   DAEMON_TOOK_OVER=1
   echo "[DISPLAY] Zygone takeover accepted; socket at ${ZYGONE_GUEST}/wayland-0"
 
+  # Release Android wpa_supplicant if running so guest NetworkManager can drive wlan0
+  stop wpa_supplicant 2>/dev/null || true
+  stop vendor.wpa_supplicant 2>/dev/null || true
+  ip link set wlan0 up 2>/dev/null || true
+
   prepare_guest_dbus "$_rootfs"
+  configure_guest_services "$_rootfs"
   chmod 1777 "${_rootfs}/tmp"
   mkdir -p "${_rootfs}/etc/phosh"
   cat > "${_rootfs}/etc/phosh/oneui-phoc.ini" <<'EOF'
@@ -1238,6 +1550,23 @@ EOF
 
   _ghome="$(awk -F: -v u="$_guser" '$1 == u { print $6; exit }' "${_rootfs}/etc/passwd")"
   [ -n "$_ghome" ] || _ghome="/home/${_guser}"
+
+  # Run by phoc (-E) AFTER phoc creates its nested Wayland socket.
+  # Updating DBus activation environment prevents DBus-activated apps from
+  # inheriting WAYLAND_DISPLAY=/run/zygone/wayland-0 and covering Phosh.
+  cat > "${_rootfs}/tmp/oneui-phosh-session.sh" <<'EOF'
+#!/bin/sh
+unset WLR_BACKENDS WLR_RENDERER WLR_NO_HARDWARE_CURSORS
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_RUNTIME_DIR GIO_USE_VFS GVFS_DISABLE_FUSE GSK_RENDERER LIBGL_ALWAYS_SOFTWARE GDK_BACKEND QT_QPA_PLATFORM MOZ_ENABLE_WAYLAND 2>/dev/null || true
+fi
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings set sm.puri.phoc auto-maximize true 2>/dev/null || true
+  gsettings set mobi.phosh.phoc auto-maximize true 2>/dev/null || true
+fi
+exec /usr/libexec/phosh --unlocked
+EOF
+  chmod 755 "${_rootfs}/tmp/oneui-phosh-session.sh"
 
   cat > "${_rootfs}/tmp/oneui-guest-launch.sh" <<EOF
 #!/bin/sh
@@ -1262,9 +1591,9 @@ export GIO_USE_VFS=local
 export GVFS_DISABLE_FUSE=1
 unset LD_LIBRARY_PATH LD_PRELOAD
 if [ -f /etc/phosh/oneui-phoc.ini ]; then
-  exec /usr/bin/dbus-run-session -- /usr/bin/phoc -C /etc/phosh/oneui-phoc.ini -E "/usr/libexec/phosh --unlocked"
+  exec /usr/bin/dbus-run-session -- /usr/bin/phoc -S -C /etc/phosh/oneui-phoc.ini -E /tmp/oneui-phosh-session.sh
 fi
-exec /usr/bin/dbus-run-session -- /usr/bin/phoc -E "/usr/libexec/phosh --unlocked"
+exec /usr/bin/dbus-run-session -- /usr/bin/phoc -S -E /tmp/oneui-phosh-session.sh
 EOF
   chmod 755 "${_rootfs}/tmp/oneui-guest-launch.sh"
 
@@ -1281,11 +1610,11 @@ EOF
   ) &
   DAEMON_SYNC_PID=$!
 
-  # Guest gets a Linux PATH and HOME. Android's PATH would hide dbus-daemon and su.
+  # Guest gets a Linux PATH and HOME. Start system daemons, then launch Phosh.
   # shellcheck disable=SC2016
   chroot "$_rootfs" /usr/bin/env -i \
     PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
-    /bin/sh -c 'echo [DBUS] starting system bus; /usr/bin/dbus-daemon --system --fork || echo [DBUS] system bus failed; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+    /bin/sh -c '/tmp/oneui-start-daemons.sh; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
   _rc=$?
 
   echo "[GUEST] Phosh session exited with code ${_rc} at $(date -Iseconds 2>/dev/null || date)"
@@ -1328,9 +1657,24 @@ cmd_switch() {
   fi
   if [ -f "${STATE_DIR}/daemon.pid" ]; then
     _oldpid="$(cat "${STATE_DIR}/daemon.pid" 2>/dev/null || true)"
-    if [ -n "$_oldpid" ] && kill -0 "$_oldpid" 2>/dev/null; then
-      err "A switch is already running (pid ${_oldpid}). Return to One UI first."
-      return 1
+    if [ -n "$_oldpid" ] && is_switcher_pid "$_oldpid"; then
+      if android_ui_running; then
+        warn "Cleaning up stale switch process (pid ${_oldpid}) left over from a previous session..."
+        kill_guest_desktops TERM
+        stop_guest_daemons
+        kill -TERM "$_oldpid" 2>/dev/null || true
+        sleep 1
+        kill_guest_desktops KILL
+        kill -KILL "$_oldpid" 2>/dev/null || true
+        unmount_guest "${ROOTFS_DIR}/nura" 2>/dev/null || true
+        unmount_guest "${ROOTFS_DIR}/prismos" 2>/dev/null || true
+        rm -f "${STATE_DIR}/daemon.pid" "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
+      else
+        err "A switch is already running (pid ${_oldpid}). Return to One UI first."
+        return 1
+      fi
+    else
+      rm -f "${STATE_DIR}/daemon.pid"
     fi
   fi
 
