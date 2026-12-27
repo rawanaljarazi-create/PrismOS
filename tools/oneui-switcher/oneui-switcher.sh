@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.2.1"
+VERSION="0.2.2"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -376,29 +376,91 @@ android_uid_taken() {
 }
 
 chown_tree_id() {
-  local _rf _old _new _kind _fmt _id _p
-  # $1 rootfs, $2 old id, $3 new id, $4 u|g. Uses -printf so toybox find works (no -uid).
+  local _rf _old _new _kind _to _rc _left _p
+  # $1 rootfs, $2 old id, $3 new id, $4 u|g.
+  # Batch with find -exec so a PrismOS tree owned entirely by uid 1000 does
+  # not spawn one chown per file. Never enter proc/sys/dev/run, and bound the
+  # walk so a stuck filesystem cannot hang the switch.
   _rf="$1"; _old="$2"; _new="$3"; _kind="$4"
-  if [ "$_kind" = "u" ]; then _fmt='%U'; else _fmt='%G'; fi
-  find "$_rf" -xdev -printf "${_fmt} %p\n" 2>/dev/null | while IFS= read -r _ent; do
-    _id="${_ent%% *}"
-    _p="${_ent#* }"
-    if [ "$_id" = "$_old" ]; then
-      if [ "$_kind" = "u" ]; then
-        chown -h "$_new" "$_p" 2>/dev/null || true
-      else
-        chgrp -h "$_new" "$_p" 2>/dev/null || true
-      fi
+  [ -d "$_rf" ] || return 1
+  _to=""
+  if command -v timeout >/dev/null 2>&1; then
+    _to="timeout 180"
+  fi
+  _rc=0
+  if find "$_rf" -maxdepth 0 -user "$_old" >/dev/null 2>&1; then
+    if [ "$_kind" = "u" ]; then
+      $_to find "$_rf" -xdev \
+        \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o \
+        -user "$_old" -exec chown -h "$_new" {} +
+      _rc=$?
+    else
+      $_to find "$_rf" -xdev \
+        \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o \
+        -group "$_old" -exec chgrp -h "$_new" {} +
+      _rc=$?
     fi
-  done
+  else
+    # Older find without -user/-group: still bound the walk and skip mounts.
+    if [ "$_kind" = "u" ]; then
+      $_to find "$_rf" -xdev \
+        \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o \
+        -print 2>/dev/null | while IFS= read -r _p; do
+          [ "$(stat -c %u "$_p" 2>/dev/null || echo)" = "$_old" ] || continue
+          chown -h "$_new" "$_p" 2>/dev/null || true
+        done
+      _rc=$?
+    else
+      $_to find "$_rf" -xdev \
+        \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o \
+        -print 2>/dev/null | while IFS= read -r _p; do
+          [ "$(stat -c %g "$_p" 2>/dev/null || echo)" = "$_old" ] || continue
+          chgrp -h "$_new" "$_p" 2>/dev/null || true
+        done
+      _rc=$?
+    fi
+  fi
+  if [ "$_rc" -eq 124 ]; then
+    warn "Remap of ${_rf} timed out after 180 s; rerun the switch to finish leftover files."
+    return 1
+  fi
+  if [ "$_kind" = "u" ]; then
+    _left="$(find "$_rf" -xdev \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o -user "$_old" -print 2>/dev/null | head -n 1)"
+  else
+    _left="$(find "$_rf" -xdev \( -path "${_rf}/proc" -o -path "${_rf}/sys" -o -path "${_rf}/dev" -o -path "${_rf}/run" \) -prune -o -group "$_old" -print 2>/dev/null | head -n 1)"
+  fi
+  if [ -n "$_left" ]; then
+    warn "Remap left ${_kind} ${_old} on ${_left}"
+    return 1
+  fi
+  return 0
+}
+
+rewrite_guest_account_ids() {
+  local _rf _user _old _new _pmode _gmode
+  _rf="$1"; _user="$2"; _old="$3"; _new="$4"
+  _pmode="$(stat -c %a "${_rf}/etc/passwd" 2>/dev/null || echo 644)"
+  _gmode="$(stat -c %a "${_rf}/etc/group" 2>/dev/null || echo 644)"
+  awk -F: -v OFS=: -v g="$_old" -v n="$_new" '$3 == g { $3 = n } { print }' \
+    "${_rf}/etc/group" > "${_rf}/etc/group.tmp" && mv "${_rf}/etc/group.tmp" "${_rf}/etc/group"
+  chmod "$_gmode" "${_rf}/etc/group" 2>/dev/null || true
+  awk -F: -v OFS=: -v u="$_user" -v old="$_old" -v n="$_new" '
+    $1 == u {
+      if ($3 == old) $3 = n
+      if ($4 == old) $4 = n
+    }
+    { print }
+  ' "${_rf}/etc/passwd" > "${_rf}/etc/passwd.tmp" && mv "${_rf}/etc/passwd.tmp" "${_rf}/etc/passwd"
+  chmod "$_pmode" "${_rf}/etc/passwd" 2>/dev/null || true
 }
 
 prepare_guest_ids() {
-  local _rf _d _user _old _cur _new _gid
+  local _rf _d _user _old _cur _new _gid _tries _stamp _files_ok _home _owner _gowner
   # Nura's user is uid/gid 10000 (an Android app uid).
   # PrismOS's user is uid/gid 1000 (Android AID_SYSTEM).
+  # The PrismOS tarball also stores the whole tree as uid/gid 1000.
   # Move the guest user to a free high uid (61000+) so it does not share an
-  # Android identity.
+  # Android identity. Safe to rerun after an interrupted remap.
   _rf="$1"; _d="$2"
   case "$_d" in
     nura) _user="$NURA_USER"; _old="$NURA_UID" ;;
@@ -407,21 +469,47 @@ prepare_guest_ids() {
   esac
   _cur="$(guest_uid_of "$_rf" "$_user")"
   [ -n "$_cur" ] || return 0
+  _stamp="${_rf}/var/lib/oneui-switcher-remap"
+  _gid="$(awk -F: -v u="$_user" '$1 == u { print $4; exit }' "${_rf}/etc/passwd")"
+
+  # 0.2.1 rewrote the account GID and left the UID on the Android id.
+  # Finish that partial account remap onto the GID it already chose.
+  if [ "$_cur" = "$_old" ] && [ -n "$_gid" ] && [ "$_gid" != "$_old" ] && [ "$_gid" -ge 61000 ] 2>/dev/null && [ "$_gid" -le 62999 ] 2>/dev/null; then
+    info "${_d} uid is still ${_old} but gid is already ${_gid}; finishing the previous remap..."
+    _files_ok=1
+    chown_tree_id "$_rf" "$_old" "$_gid" u || _files_ok=0
+    chown_tree_id "$_rf" "$_old" "$_gid" g || _files_ok=0
+    if [ "$_files_ok" != "1" ]; then
+      warn "${_d} file remap is incomplete; account uid was left unchanged so a rerun can finish."
+      return 1
+    fi
+    rewrite_guest_account_ids "$_rf" "$_user" "$_old" "$_gid"
+    mkdir -p "${_rf}/var/lib"
+    echo "${_old} ${_gid} done" > "$_stamp" 2>/dev/null || true
+    ok "${_d} user '${_user}' now uid $(guest_uid_of "$_rf" "$_user")"
+    return 0
+  fi
+
   if [ "$_cur" != "$_old" ]; then
-    # Already remapped. If the home directory belongs to a different high uid,
-    # a previous remap changed the account but not the files. Fix that.
+    # Account already moved. Finish any files a previous attempt left on the
+    # original uid/gid, including an interrupted walk.
+    info "${_d} user '${_user}' is already uid ${_cur}; finishing leftover ownership..."
+    chown_tree_id "$_rf" "$_old" "$_cur" u || true
+    chown_tree_id "$_rf" "$_old" "$_cur" g || true
     _home="$(awk -F: -v u="$_user" '$1 == u { print $6; exit }' "${_rf}/etc/passwd")"
     if [ -n "$_home" ] && [ -d "${_rf}${_home}" ]; then
       _owner="$(stat -c %u "${_rf}${_home}" 2>/dev/null || echo "$_cur")"
       if [ "$_owner" != "$_cur" ] && [ "$_owner" != "0" ]; then
         info "${_d} home is owned by uid ${_owner}, but ${_user} is uid ${_cur}; fixing ownership..."
-        chown_tree_id "$_rf" "$_owner" "$_cur" u
+        chown_tree_id "$_rf" "$_owner" "$_cur" u || true
         _gowner="$(stat -c %g "${_rf}${_home}" 2>/dev/null || echo "$_cur")"
         if [ "$_gowner" != "$_cur" ] && [ "$_gowner" != "0" ]; then
-          chown_tree_id "$_rf" "$_gowner" "$_cur" g
+          chown_tree_id "$_rf" "$_gowner" "$_cur" g || true
         fi
       fi
     fi
+    mkdir -p "${_rf}/var/lib"
+    echo "${_old} ${_cur} done" > "$_stamp" 2>/dev/null || true
     return 0
   fi
   if [ "$_d" = "nura" ] && [ -r /data/system/packages.list ] && ! android_uid_taken "$_old"; then
@@ -429,18 +517,29 @@ prepare_guest_ids() {
     return 0
   fi
   _new="$NURA_SAFE_UID"
+  _tries=0
   while android_uid_taken "$_new" || grep -q ":x:${_new}:" "${_rf}/etc/passwd" 2>/dev/null || grep -q ":x:${_new}:" "${_rf}/etc/group" 2>/dev/null; do
     _new=$(( _new + 1 ))
+    _tries=$(( _tries + 1 ))
+    if [ "$_tries" -ge 2000 ]; then
+      warn "Could not find a free uid for ${_d} user '${_user}'."
+      return 1
+    fi
   done
-  _gid="$(awk -F: -v u="$_user" '$1 == u { print $4; exit }' "${_rf}/etc/passwd")"
   info "${_d} uid ${_old} collides with an Android uid; remapping user '${_user}' to uid ${_new}..."
-  chown_tree_id "$_rf" "$_old" "$_new" u
+  mkdir -p "${_rf}/var/lib"
+  echo "${_old} ${_new} running" > "$_stamp" 2>/dev/null || true
+  _files_ok=1
+  chown_tree_id "$_rf" "$_old" "$_new" u || _files_ok=0
   if [ "$_gid" = "$_old" ]; then
-    chown_tree_id "$_rf" "$_old" "$_new" g
-    awk -F: -v OFS=: -v g="$_old" -v n="$_new" '$3 == g { $3 = n } { print }' "${_rf}/etc/group" > "${_rf}/etc/group.tmp" && mv "${_rf}/etc/group.tmp" "${_rf}/etc/group"
-    sed -i "s/^\(${_user}:[^:]*:[^:]*:\)${_old}:/\1${_new}:/" "${_rf}/etc/passwd"
+    chown_tree_id "$_rf" "$_old" "$_new" g || _files_ok=0
   fi
-  sed -i "s/^\(${_user}:[^:]*:\)${_old}:/\1${_new}:/" "${_rf}/etc/passwd"
+  if [ "$_files_ok" != "1" ]; then
+    warn "${_d} file remap is incomplete; account ids were left unchanged so a rerun can finish."
+    return 1
+  fi
+  rewrite_guest_account_ids "$_rf" "$_user" "$_old" "$_new"
+  echo "${_old} ${_new} done" > "$_stamp" 2>/dev/null || true
   ok "${_d} user '${_user}' now uid $(guest_uid_of "$_rf" "$_user")"
 }
 
@@ -705,7 +804,10 @@ install_distro() {
   if ! verify_extraction "$_d" "$_dest"; then
     return 1
   fi
-  prepare_guest_ids "$_dest" "$_d"
+  if ! prepare_guest_ids "$_dest" "$_d"; then
+    err "Could not remap the ${_d} guest user. The rootfs was left in place so install can be retried."
+    return 1
+  fi
   case "$_d" in
     nura) install_guest_helpers "$_dest" "$NURA_USER" ;;
     prismos) install_guest_helpers "$_dest" "$PRISM_USER" ;;
@@ -961,10 +1063,26 @@ is_switcher_pid() {
   return 1
 }
 
+guest_proc_is_udev() {
+  # True when this process is a guest udevd or udev-worker.
+  local _p="$1" _exe _cmd
+  _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+  case "$_exe" in
+    */systemd-udevd|*/udevd|*/udevadm) return 0 ;;
+  esac
+  _cmd="$(tr '\0' ' ' < "${_p}/cmdline" 2>/dev/null || true)"
+  case "$_cmd" in
+    *systemd-udevd*|*udevd*|*udev-worker*|*udevadm*) return 0 ;;
+  esac
+  return 1
+}
+
 stop_guest_daemons() {
   # Stop daemons spawned inside guest rootfs so they do not hold mounts open
   # or fight Android's netd/wpa_supplicant when One UI comes back.
-  local _rf _pid _p _root _pf _exe
+  # udev workers can outlive a dead udevd, so both TERM and KILL passes also
+  # match udev-worker when /proc/<pid>/root cannot be read.
+  local _rf _pid _p _root _pf
   for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
     # systemd-udevd pid files, in case an older run left a daemonized udevd.
     for _pf in "${_rf}/run/udev/udevd.pid" "${_rf}/run/udevd.pid" "${_rf}/run/systemd/udevd.pid"; do
@@ -1000,11 +1118,9 @@ stop_guest_daemons() {
         kill -TERM "$_pid" 2>/dev/null || true
         ;;
       '')
-        # Fallback only when /proc/<pid>/root cannot be read: udevd by executable name.
-        _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
-        case "$_exe" in
-          */systemd-udevd|*/udevd) kill -TERM "$_pid" 2>/dev/null || true ;;
-        esac
+        if guest_proc_is_udev "$_p"; then
+          kill -TERM "$_pid" 2>/dev/null || true
+        fi
         ;;
     esac
   done
@@ -1019,14 +1135,93 @@ stop_guest_daemons() {
         kill -KILL "$_pid" 2>/dev/null || true
         ;;
       '')
-        # Fallback only when /proc/<pid>/root cannot be read: udevd by executable name.
-        _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
-        case "$_exe" in
-          */systemd-udevd|*/udevd) kill -KILL "$_pid" 2>/dev/null || true ;;
-        esac
+        if guest_proc_is_udev "$_p"; then
+          kill -KILL "$_pid" 2>/dev/null || true
+        fi
         ;;
     esac
   done
+}
+
+wifi_iface_name() {
+  local _wifi
+  _wifi=""
+  if command -v getprop >/dev/null 2>&1; then
+    _wifi="$(getprop wifi.interface 2>/dev/null || true)"
+  fi
+  case "$_wifi" in
+    ''|*[!A-Za-z0-9._-]*) _wifi="wlan0" ;;
+  esac
+  printf '%s\n' "$_wifi"
+}
+
+unblock_wifi_rfkill() {
+  local _s _t
+  for _s in /sys/class/rfkill/rfkill*; do
+    [ -f "${_s}/type" ] || continue
+    _t="$(cat "${_s}/type" 2>/dev/null || true)"
+    case "$_t" in
+      wlan|wifi)
+        echo 0 > "${_s}/soft" 2>/dev/null || true
+        echo 1 > "${_s}/state" 2>/dev/null || true
+        ;;
+    esac
+  done
+}
+
+prepare_wifi_for_guest() {
+  # Zygone takeover sets the Wi-Fi interface down and flushes its address.
+  # Android may also leave the chip soft-blocked. Bring the interface back
+  # before the guest starts NetworkManager.
+  local _wifi _i _n
+  stop wpa_supplicant 2>/dev/null || true
+  stop vendor.wpa_supplicant 2>/dev/null || true
+  unblock_wifi_rfkill
+  if command -v rfkill >/dev/null 2>&1; then
+    rfkill unblock wifi 2>/dev/null || rfkill unblock wlan 2>/dev/null || true
+  fi
+  _wifi="$(wifi_iface_name)"
+  _i=0
+  while [ "$_i" -lt 8 ]; do
+    [ -d "/sys/class/net/${_wifi}" ] && break
+    _i=$(( _i + 1 ))
+    sleep 1
+  done
+  if [ -d "/sys/class/net/${_wifi}" ]; then
+    ip link set "$_wifi" down 2>/dev/null || true
+    ip addr flush dev "$_wifi" 2>/dev/null || true
+    ip link set "$_wifi" up 2>/dev/null || true
+    echo "[WIFI] ${_wifi} after takeover: $(cat /sys/class/net/${_wifi}/operstate 2>/dev/null || echo unknown)"
+  else
+    echo "[WIFI] ${_wifi} is missing after takeover; guest will try to recreate it."
+  fi
+  for _n in /sys/class/net/*; do
+    [ -d "$_n" ] || continue
+    if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
+      ip link set "$(basename "$_n")" up 2>/dev/null || true
+    fi
+  done
+}
+
+restore_android_wifi() {
+  # Guest NetworkManager and wpa_supplicant must already be stopped.
+  # Hand the interface back to Android and turn Wi-Fi on again.
+  local _wifi
+  _wifi="$(wifi_iface_name)"
+  if [ -d "/sys/class/net/${_wifi}" ]; then
+    ip link set "$_wifi" down 2>/dev/null || true
+    ip addr flush dev "$_wifi" 2>/dev/null || true
+  fi
+  unblock_wifi_rfkill
+  start wpa_supplicant 2>/dev/null || true
+  start vendor.wpa_supplicant 2>/dev/null || true
+  if command -v svc >/dev/null 2>&1; then
+    svc wifi enable 2>/dev/null || true
+  fi
+  if command -v cmd >/dev/null 2>&1; then
+    cmd wifi set-wifi-enabled enabled 2>/dev/null || true
+  fi
+  echo "[RESTORE] Android Wi-Fi restore requested for ${_wifi}"
 }
 
 watch_android_return() {
@@ -1149,6 +1344,7 @@ restore_oneui() {
     echo "[RESTORE] Android UI not running after zygone stop; asking Android to start it..."
     start 2>/dev/null || true
   fi
+  restore_android_wifi
 
   rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested" "${STATE_DIR}/hwkey.pid" "${STATE_DIR}/daemon.pid"
   RESTORED_ONCE=1
@@ -1469,6 +1665,8 @@ EOF
   cat > "${_rf}/tmp/oneui-start-daemons.sh" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# systemd udevadm trigger/settle/control refuse to run in a chroot unless this is set.
+export SYSTEMD_IGNORE_CHROOT=1
 LOG=/tmp/oneui-daemons.log
 PIDS=/run/oneui-daemons.pids
 : > "$LOG"
@@ -1489,20 +1687,88 @@ echo "[DBUS] starting system bus"
 /usr/bin/dbus-daemon --system --fork >> "$LOG" 2>&1 || echo "[DBUS] system bus failed"
 sleep 1
 
+# Bound workers so a leftover udevd cannot fill the process table.
+# --resolve-names=never avoids hangs on missing systemd userdb in the chroot.
 for _u in /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd /sbin/udevd /usr/bin/udevd; do
   if [ -x "$_u" ]; then
     # No --daemon: that forks and the recorded pid would be the parent that exits.
-    start_bg udevd "$_u"
-    if command -v udevadm >/dev/null 2>&1; then
-      udevadm trigger --subsystem-match=net --subsystem-match=power_supply --subsystem-match=rfkill --subsystem-match=bluetooth --subsystem-match=iio >> "$LOG" 2>&1 || true
-    fi
+    start_bg udevd "$_u" --children-max=8 --event-timeout=30 --resolve-names=never
     break
   fi
 done
 
+_w=0
+while [ "$_w" -lt 10 ]; do
+  if [ -S /run/udev/control ] || [ -S /run/udev/io.systemd.Udev ]; then
+    break
+  fi
+  _w=$(( _w + 1 ))
+  sleep 1
+done
+
+# Coldplug existing devices. udevadm trigger is a no-op in a chroot unless
+# SYSTEMD_IGNORE_CHROOT=1. Fall back to writing sysfs uevent files.
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm trigger --action=add --subsystem-match=net --subsystem-match=power_supply --subsystem-match=rfkill --subsystem-match=bluetooth --subsystem-match=iio >> "$LOG" 2>&1 || true
+  udevadm settle --timeout=15 >> "$LOG" 2>&1 || true
+fi
+# Always replay add events for the devices NetworkManager and the desktop need.
+# A previous guest run can leave /run/udev/data behind, and trigger is ignored
+# in a chroot when SYSTEMD_IGNORE_CHROOT is unset.
+echo "[UDEV] coldplug net/rfkill/power/bluetooth/iio via sysfs uevents" >> "$LOG"
+for _cls in net rfkill power_supply bluetooth; do
+  for _d in /sys/class/${_cls}/*; do
+    [ -f "${_d}/uevent" ] && echo add > "${_d}/uevent" 2>/dev/null || true
+  done
+done
+for _d in /sys/bus/iio/devices/*; do
+  [ -f "${_d}/uevent" ] && echo add > "${_d}/uevent" 2>/dev/null || true
+done
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm settle --timeout=15 >> "$LOG" 2>&1 || true
+else
+  sleep 2
+fi
+
 if command -v rfkill >/dev/null 2>&1; then
   rfkill unblock all >> "$LOG" 2>&1 || true
 fi
+for _s in /sys/class/rfkill/rfkill*; do
+  [ -f "${_s}/type" ] || continue
+  _t="$(cat "${_s}/type" 2>/dev/null || true)"
+  case "$_t" in
+    wlan|wifi)
+      echo 0 > "${_s}/soft" 2>/dev/null || true
+      echo 1 > "${_s}/state" 2>/dev/null || true
+      ;;
+  esac
+done
+
+# Recreate a missing Wi-Fi interface from its phy when the driver dropped it.
+_wifi=""
+for _n in /sys/class/net/*; do
+  [ -d "$_n" ] || continue
+  if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
+    _wifi="$(basename "$_n")"
+    break
+  fi
+done
+if [ -z "$_wifi" ] && [ -d /sys/class/ieee80211 ]; then
+  for _phy in /sys/class/ieee80211/*; do
+    [ -d "$_phy" ] || continue
+    if command -v iw >/dev/null 2>&1; then
+      iw phy "$(basename "$_phy")" interface add wlan0 type managed >> "$LOG" 2>&1 || true
+    fi
+    break
+  done
+fi
+for _n in /sys/class/net/*; do
+  [ -d "$_n" ] || continue
+  if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
+    ip link set "$(basename "$_n")" up >> "$LOG" 2>&1 || true
+  fi
+done
+
 
 if [ -r /proc/sys/net/ipv4/ip_forward ] && [ ! -f /run/oneui-ip_forward.prev ]; then
   cat /proc/sys/net/ipv4/ip_forward > /run/oneui-ip_forward.prev 2>/dev/null || true
@@ -1542,6 +1808,11 @@ for _nm in /usr/sbin/NetworkManager /usr/bin/NetworkManager; do
     break
   fi
 done
+sleep 2
+if command -v nmcli >/dev/null 2>&1; then
+  nmcli radio wifi on >> "$LOG" 2>&1 || true
+  nmcli device status >> "$LOG" 2>&1 || true
+fi
 
 for _mm in /usr/sbin/ModemManager /usr/bin/ModemManager; do
   if [ -x "$_mm" ]; then
@@ -1576,6 +1847,12 @@ sleep 3
 {
   echo ""
   echo "--- HARDWARE SUMMARY ---"
+  echo "$ ls /sys/class/net"
+  ls /sys/class/net 2>&1 || true
+  echo "$ ip link"
+  if command -v ip >/dev/null 2>&1; then ip link 2>&1 || true; else echo "(ip not installed)"; fi
+  echo "$ ls /sys/class/ieee80211"
+  ls -l /sys/class/ieee80211 2>&1 || true
   echo "$ nmcli device"
   if command -v nmcli >/dev/null 2>&1; then timeout 10 nmcli device 2>&1 || true; else echo "(nmcli not installed)"; fi
   echo "$ rfkill list"
@@ -1662,6 +1939,12 @@ daemon_switch() {
     exit 1
   fi
 
+  # Remap before mounting proc/sys/dev and before Zygone takeover, so a
+  # large PrismOS tree cannot hang the phone after One UI is already stopped.
+  if ! prepare_guest_ids "$_rootfs" "$_distro"; then
+    echo "[ERR] Guest user remap did not finish. One UI was not stopped. Rerun the switch to continue."
+    exit 1
+  fi
   _guid="$(guest_uid_of "$_rootfs" "$_guser")"
   if [ -z "$_guid" ]; then
     echo "[ERR] Could not find user '${_guser}' in ${_rootfs}/etc/passwd."
@@ -1716,10 +1999,9 @@ daemon_switch() {
   DAEMON_TOOK_OVER=1
   echo "[DISPLAY] Zygone takeover accepted; socket at ${ZYGONE_GUEST}/wayland-0"
 
-  # Release Android wpa_supplicant if running so guest NetworkManager can drive wlan0
-  stop wpa_supplicant 2>/dev/null || true
-  stop vendor.wpa_supplicant 2>/dev/null || true
-  ip link set wlan0 up 2>/dev/null || true
+  # Zygone takeover stops netd and sets Wi-Fi down. Release Android
+  # wpa_supplicant and bring the interface back up for the guest.
+  prepare_wifi_for_guest
 
   prepare_guest_dbus "$_rootfs"
   configure_guest_services "$_rootfs"
@@ -1738,7 +2020,6 @@ EOF
     bind_mount "$ZYGONE_GUEST" "${_rootfs}/run/zygone"
   fi
 
-  prepare_guest_ids "$_rootfs" "$_distro"
   _guid="$(guest_uid_of "$_rootfs" "$_guser")"
   configure_guest_permissions "$_rootfs" "$_guser"
   chown "${_guid}:${_guid}" "${_rootfs}/run/user/${_guid}" 2>/dev/null || true

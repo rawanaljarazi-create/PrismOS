@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.2.1 beta (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.2.2 beta (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh | su -c sh
+curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -54,8 +54,17 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 
 - Not yet tested on the Galaxy A22 itself.
 - The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
-- During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
+- During a Zygone takeover Android's UI and netd stop, and Zygone sets the Wi-Fi interface down. The guest starts its own `wpa_supplicant` and NetworkManager so Phosh can use Wi-Fi. Mobile data stays unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
+- Landscape mode will never be fixed. Phosh landscape mode keeps the vertical controls.
+
+## 0.2.2 beta fixes
+
+- Wi-Fi adapters were missing in the guest because the desktop runs in a chroot. systemd `udevadm trigger` and `udevadm settle` refuse to run in a chroot, so existing interfaces such as `wlan0` never entered the udev database and NetworkManager did not realize them. The guest now sets `SYSTEMD_IGNORE_CHROOT=1`, waits for `udevd`, coldplugs net/rfkill/power/bluetooth/iio devices, and falls back to writing sysfs `uevent` files.
+- After takeover the switcher unblocks Wi-Fi rfkill, brings the `wifi.interface` (usually `wlan0`) back up, and recreates a missing managed interface from its phy when `iw` is available.
+- Returning to One UI stops the guest network daemons, hands the Wi-Fi interface back, and asks Android to enable Wi-Fi again (`wpa_supplicant`, `svc wifi enable`).
+- Guest `systemd-udevd` is started with `--children-max=8`, `--event-timeout=30`, and `--resolve-names=never`. Stopping guest daemons also kills leftover `udev-worker` processes.
+- PrismOS no longer hangs at "remapping user". The 0.4.2 rootfs is owned by uid/gid 1000, and the old remap ran one `chown` per file after One UI was already stopped. It also rewrote the account GID and left the UID at 1000, so the next switch walked the tree again. Remap now batches `find -exec`, skips `proc`/`sys`/`dev`/`run`, stops after 180 seconds, updates both UID and GID, and finishes leftover files if a previous attempt was interrupted, including a 0.2.1 run that changed only the GID. The remap runs before Zygone takeover.
 
 ## 0.2.1 beta fixes
 
