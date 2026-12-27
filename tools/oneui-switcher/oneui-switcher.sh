@@ -2250,7 +2250,7 @@ cmd_status() {
     _active="$(cat "${STATE_DIR}/active")"
   fi
 
-  printf '%s=== One UI Linux Switcher v%s Status ===%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
+  printf '%s=== One UI Linux Switcher v%s experimental Status ===%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
   printf '  Architecture : %s\n' "$_arch"
   printf '  Kernel       : %s\n' "$_kern"
   printf '  Active OS    : %s\n' "$_active"
@@ -2446,7 +2446,7 @@ draw_cui() {
 
     printf '%s' "$C_CLEAR"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s|%s  %sONE UI -> LINUX SWITCHER  v%s  (ARM64 Real Phosh GUI)%s   %s|%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$VERSION" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '%s|%s  %sONE UI -> LINUX SWITCHER  v%s  experimental%s          %s|%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$VERSION" "$C_RESET" "$C_CYAN" "$C_RESET"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
     printf '  Device  : %s (%s, kernel %s)\n' "$_model" "$_arch" "$_kern"
     printf '  Runtime : %s   |   Display: %s\n' "$_rt" "$_disp"
@@ -2506,7 +2506,7 @@ draw_cui() {
 
 show_help() {
   cat <<EOF
-One UI Linux Switcher v${VERSION} — Switch rooted ARM64 Android between One UI, Nura 26.12, and PrismOS 0.4.2
+One UI Linux Switcher v${VERSION} experimental — Switch rooted ARM64 Android between One UI, Nura 26.12, and PrismOS 0.4.2
 
 Usage:
   oneui-switcher                       Launch interactive full-screen CUI menu
