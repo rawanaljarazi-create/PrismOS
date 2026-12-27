@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.2.2 beta (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.2.3 beta (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh | su -c sh
+curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -57,6 +57,11 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 - During a Zygone takeover Android's UI and netd stop, and Zygone sets the Wi-Fi interface down. The guest starts its own `wpa_supplicant` and NetworkManager so Phosh can use Wi-Fi. Mobile data stays unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
 - Landscape mode will never be fixed. Phosh landscape mode keeps the vertical controls.
+
+## 0.2.3 beta fixes
+
+- Starting a switch no longer prints `can't open /proc/<pid>/cmdline` for kernel threads and processes that exit during cleanup. mksh reports that failed open before a later `2>/dev/null` takes effect. Cleanup now reads `/proc/<pid>/cmdline` quietly, skips empty kernel-thread cmdlines, and still stops guest daemons and leftover `udev-worker` processes.
+- This branch has no GitHub release yet. The install command and script self-update read `oneui-switcher.sh` from the raw branch URL.
 
 ## 0.2.2 beta fixes
 

@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,13 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.2/oneui-switcher.sh"
+# No GitHub release for this branch yet. Self-update and the curl installer
+# read the script from the branch itself.
+SELF_URL="https://raw.githubusercontent.com/${REPO_SLUG}/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -1041,7 +1043,7 @@ escape_app_cgroup() {
       echo "$_pid" > "$_cg" 2>/dev/null || true
     fi
   done
-  echo "[DAEMON] pid ${_pid} cgroup: $(tr '\n' ' ' < /proc/self/cgroup 2>/dev/null)"
+  echo "[DAEMON] pid ${_pid} cgroup: $(tr '\n' ' ' 2>/dev/null < /proc/self/cgroup)"
 }
 
 android_ui_running() {
@@ -1051,12 +1053,43 @@ android_ui_running() {
     || [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ]
 }
 
+proc_cmdline() {
+  # Print /proc/<pid>/cmdline with NULs turned into spaces.
+  # Empty output means the pid exited, is a kernel thread, or has no cmdline.
+  # mksh reports a failed input open on the stderr that is active when the
+  # open happens, so stderr must be redirected before the file is opened.
+  # Android mksh can read NULs itself; dash cannot, so dash falls back to tr.
+  local _file _arg _out
+  _file="$1"
+  _out=""
+  if [ -n "${KSH_VERSION:-}" ]; then
+    _arg=""
+    while IFS= read -r -d '' _arg || [ -n "$_arg" ]; do
+      if [ -z "$_out" ]; then
+        _out="$_arg"
+      else
+        _out="${_out} ${_arg}"
+      fi
+      _arg=""
+    done 2>/dev/null < "$_file"
+    printf '%s' "$_out"
+  else
+    tr '\0' ' ' 2>/dev/null < "$_file" || true
+  fi
+}
+
+proc_comm() {
+  local _comm
+  _comm=""
+  IFS= read -r _comm 2>/dev/null < "$1" || true
+  printf '%s' "$_comm"
+}
+
 is_switcher_pid() {
   local _pid="$1" _cmd
   [ -n "$_pid" ] || return 1
   kill -0 "$_pid" 2>/dev/null || return 1
-  [ -r "/proc/${_pid}/cmdline" ] || return 1
-  _cmd="$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null || true)"
+  _cmd="$(proc_cmdline "/proc/${_pid}/cmdline")"
   case "$_cmd" in
     *oneui-switcher*) return 0 ;;
   esac
@@ -1065,14 +1098,19 @@ is_switcher_pid() {
 
 guest_proc_is_udev() {
   # True when this process is a guest udevd or udev-worker.
-  local _p="$1" _exe _cmd
-  _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
-  case "$_exe" in
-    */systemd-udevd|*/udevd|*/udevadm) return 0 ;;
-  esac
-  _cmd="$(tr '\0' ' ' < "${_p}/cmdline" 2>/dev/null || true)"
+  # $1 is /proc/<pid>, $2 is an optional cmdline already read by the caller.
+  local _p _cmd _comm
+  _p="$1"
+  _cmd="${2:-}"
+  if [ -z "$_cmd" ]; then
+    _cmd="$(proc_cmdline "${_p}/cmdline")"
+  fi
   case "$_cmd" in
-    *systemd-udevd*|*udevd*|*udev-worker*|*udevadm*) return 0 ;;
+    *systemd-udevd*|*udev-worker*|*udevadm*|*udevd*) return 0 ;;
+  esac
+  _comm="$(proc_comm "${_p}/comm")"
+  case "$_comm" in
+    systemd-udevd|udevd|udev-worker|udevadm|*udev-worker*) return 0 ;;
   esac
   return 1
 }
@@ -1082,7 +1120,7 @@ stop_guest_daemons() {
   # or fight Android's netd/wpa_supplicant when One UI comes back.
   # udev workers can outlive a dead udevd, so both TERM and KILL passes also
   # match udev-worker when /proc/<pid>/root cannot be read.
-  local _rf _pid _p _root _pf
+  local _rf _pid _p _root _pf _cmd _sig
   for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
     # systemd-udevd pid files, in case an older run left a daemonized udevd.
     for _pf in "${_rf}/run/udev/udevd.pid" "${_rf}/run/udevd.pid" "${_rf}/run/systemd/udevd.pid"; do
@@ -1108,38 +1146,28 @@ stop_guest_daemons() {
       rm -f "${_rf}/run/oneui-daemons.pids"
     fi
   done
-  for _p in /proc/[0-9]*; do
-    _pid="${_p#/proc/}"
-    [ "$_pid" = "$$" ] && continue
-    [ "$_pid" = "$PPID" ] && continue
-    _root="$(readlink "${_p}/root" 2>/dev/null || true)"
-    case "$_root" in
-      "${ROOTFS_DIR}/"*)
-        kill -TERM "$_pid" 2>/dev/null || true
-        ;;
-      '')
-        if guest_proc_is_udev "$_p"; then
-          kill -TERM "$_pid" 2>/dev/null || true
-        fi
-        ;;
-    esac
-  done
-  sleep 1
-  for _p in /proc/[0-9]*; do
-    _pid="${_p#/proc/}"
-    [ "$_pid" = "$$" ] && continue
-    [ "$_pid" = "$PPID" ] && continue
-    _root="$(readlink "${_p}/root" 2>/dev/null || true)"
-    case "$_root" in
-      "${ROOTFS_DIR}/"*)
-        kill -KILL "$_pid" 2>/dev/null || true
-        ;;
-      '')
-        if guest_proc_is_udev "$_p"; then
-          kill -KILL "$_pid" 2>/dev/null || true
-        fi
-        ;;
-    esac
+  for _sig in TERM KILL; do
+    for _p in /proc/[0-9]*; do
+      _pid="${_p#/proc/}"
+      [ "$_pid" = "$$" ] && continue
+      [ "$_pid" = "$PPID" ] && continue
+      # Kernel threads and processes that exit during the scan have an empty
+      # or unreadable cmdline. Skip them before spawning readlink.
+      _cmd="$(proc_cmdline "${_p}/cmdline")"
+      [ -n "$_cmd" ] || continue
+      _root="$(readlink "${_p}/root" 2>/dev/null || true)"
+      case "$_root" in
+        "${ROOTFS_DIR}/"*)
+          kill "-${_sig}" "$_pid" 2>/dev/null || true
+          ;;
+        '')
+          if guest_proc_is_udev "$_p" "$_cmd"; then
+            kill "-${_sig}" "$_pid" 2>/dev/null || true
+          fi
+          ;;
+      esac
+    done
+    [ "$_sig" = "TERM" ] && sleep 1
   done
 }
 
@@ -1271,19 +1299,20 @@ kill_guest_desktops() {
     _pid="${_p#/proc/}"
     [ "$_pid" = "$$" ] && continue
     [ "$_pid" = "$PPID" ] && continue
-    _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
-    _cmd="$(tr '\0' ' ' < "${_p}/cmdline" 2>/dev/null || true)"
-    case "$_exe $_cmd" in
+    _cmd="$(proc_cmdline "${_p}/cmdline")"
+    [ -n "$_cmd" ] || continue
+    case "$_cmd" in
       *oneui-switcher*) continue ;;
     esac
-    case "$_exe" in
-      */phoc|*/phosh)
+    case "$_cmd" in
+      /usr/bin/phoc|/usr/bin/phoc\ *|*/usr/bin/phoc|*/usr/bin/phoc\ *|/usr/libexec/phosh|/usr/libexec/phosh\ *|*/usr/libexec/phosh|*/usr/libexec/phosh\ *|phoc|phoc\ *|phosh|phosh\ *)
         kill "-${_sig}" "$_pid" 2>/dev/null || true
         continue
         ;;
     esac
-    case "$_cmd" in
-      /usr/bin/phoc*|*/usr/bin/phoc\ *|/usr/libexec/phosh*|*/usr/libexec/phosh\ *)
+    _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+    case "$_exe" in
+      */phoc|*/phosh)
         kill "-${_sig}" "$_pid" 2>/dev/null || true
         ;;
     esac
@@ -1569,7 +1598,7 @@ prepare_guest_dbus() {
     if [ -s "${_rf}/var/lib/dbus/machine-id" ]; then
       cp "${_rf}/var/lib/dbus/machine-id" "${_rf}/etc/machine-id"
     else
-      tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32 > "${_rf}/etc/machine-id" || true
+      tr -dc 'a-f0-9' 2>/dev/null < /dev/urandom | head -c 32 > "${_rf}/etc/machine-id" || true
       echo >> "${_rf}/etc/machine-id"
       cp "${_rf}/etc/machine-id" "${_rf}/var/lib/dbus/machine-id" 2>/dev/null || true
     fi
@@ -2245,7 +2274,7 @@ get_logs_bytes() {
     if [ -d "$_dir" ]; then
       for _f in "$_dir"/switch-*.log; do
         if [ -f "$_f" ]; then
-          _sz="$(wc -c < "$_f" 2>/dev/null || echo 0)"
+          _sz="$(wc -c 2>/dev/null < "$_f" || echo 0)"
           _total=$(( _total + _sz ))
         fi
       done
@@ -2355,7 +2384,7 @@ cmd_logs() {
       for _f in "$DATA_LOG_DIR"/switch-*.log; do
         if [ -f "$_f" ]; then
           _found=1
-          _sz="$(format_bytes "$(wc -c < "$_f" 2>/dev/null || echo 0)")"
+          _sz="$(format_bytes "$(wc -c 2>/dev/null < "$_f" || echo 0)")"
           printf '  - %s (%s)\n' "$(basename "$_f")" "$_sz"
         fi
       done
