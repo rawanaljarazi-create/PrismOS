@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -464,6 +464,103 @@ add_group_member() {
   fi
 }
 
+add_existing_group_member() {
+  local _gf _gn _gu
+  # $1 group file, $2 group name, $3 user. Only touches groups that exist.
+  _gf="$1"; _gn="$2"; _gu="$3"
+  [ -f "$_gf" ] || return 0
+  awk -F: -v g="$_gn" '$1 == g { f = 1 } END { exit !f }' "$_gf" || return 0
+  awk -F: -v OFS=: -v g="$_gn" -v u="$_gu" '
+    $1 == g {
+      n = split($4, m, ",")
+      have = 0
+      for (i = 1; i <= n; i++) if (m[i] == u) have = 1
+      if (!have) $4 = ($4 == "" ? u : $4 "," u)
+    }
+    { print }
+  ' "$_gf" > "${_gf}.tmp" && cat "${_gf}.tmp" > "$_gf" && rm -f "${_gf}.tmp"
+}
+
+configure_guest_permissions() {
+  local _rf _guser _gd _pgid _f _deny _found _grp _in
+  # The guest has no logind, so polkit never sees the desktop user as an
+  # "active" local session and falls back to allow_any/allow_inactive, which
+  # deny or ask for an admin password for NetworkManager, UPower, sensors, etc.
+  # Allow the guest user those actions with a rules.d rule.
+  _rf="$1"; _guser="$2"
+  [ -n "$_guser" ] || return 0
+
+  for _grp in bluetooth netdev plugdev; do
+    add_existing_group_member "${_rf}/etc/group" "$_grp" "$_guser"
+  done
+  _in="$(awk -F: -v u="$_guser" '$4 == u || index("," $4 ",", "," u ",") { printf "%s ", $1 }' "${_rf}/etc/group" 2>/dev/null)"
+  echo "[PERM] ${_guser} supplementary groups: ${_in}"
+
+  _gd="${_rf}/etc/polkit-1/rules.d"
+  mkdir -p "$_gd"
+  _pgid="$(awk -F: '$1 == "polkitd" { print $3; exit }' "${_rf}/etc/group" 2>/dev/null || true)"
+  if [ -n "$_pgid" ]; then
+    chown "0:${_pgid}" "${_rf}/etc/polkit-1" "$_gd" 2>/dev/null || true
+  fi
+  chmod 750 "${_rf}/etc/polkit-1" "$_gd" 2>/dev/null || true
+  cat > "${_gd}/49-oneui-switcher.rules" <<EOF
+// Installed by One UI Linux Switcher. The guest runs without systemd-logind,
+// so the desktop user is never an active session. Let it control networking,
+// power, Bluetooth, location and sensors without an admin password.
+polkit.addRule(function(action, subject) {
+    if (subject.user != "${_guser}") {
+        return;
+    }
+    var id = action.id;
+    if (id.indexOf("org.freedesktop.NetworkManager.") == 0 ||
+        id.indexOf("org.freedesktop.ModemManager1.") == 0 ||
+        id.indexOf("org.freedesktop.UPower.") == 0 ||
+        id.indexOf("org.freedesktop.upower.") == 0 ||
+        id.indexOf("org.bluez.") == 0 ||
+        id.indexOf("org.freedesktop.GeoClue2.") == 0 ||
+        id.indexOf("net.hadess.SensorProxy.") == 0) {
+        return polkit.Result.YES;
+    }
+    return;
+});
+EOF
+  chmod 644 "${_gd}/49-oneui-switcher.rules" 2>/dev/null || true
+  echo "[PERM] polkit rule for '${_guser}' written to /etc/polkit-1/rules.d/49-oneui-switcher.rules"
+
+  # D-Bus policy for org.bluez: report what the guest ships, and always add an
+  # explicit allow so the guest user can talk to bluetoothd.
+  _deny=0
+  _found=0
+  for _f in "${_rf}/etc/dbus-1/system.d/bluetooth.conf" "${_rf}/usr/share/dbus-1/system.d/bluetooth.conf"; do
+    [ -f "$_f" ] || continue
+    _found=1
+    if grep -q '<deny[^>]*org\.bluez' "$_f" 2>/dev/null; then
+      _deny=1
+      echo "[PERM] ${_f#${_rf}} denies some org.bluez access"
+    else
+      echo "[PERM] ${_f#${_rf}} has no org.bluez deny"
+    fi
+  done
+  [ "$_found" -eq 1 ] || echo "[PERM] no bluetooth.conf in the guest (bluez not installed yet?)"
+  mkdir -p "${_rf}/etc/dbus-1/system.d"
+  cat > "${_rf}/etc/dbus-1/system.d/49-oneui-switcher-bluez.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="${_guser}">
+    <allow send_destination="org.bluez"/>
+    <allow receive_sender="org.bluez"/>
+  </policy>
+</busconfig>
+EOF
+  chmod 644 "${_rf}/etc/dbus-1/system.d/49-oneui-switcher-bluez.conf" 2>/dev/null || true
+  if [ "$_deny" -eq 1 ]; then
+    echo "[PERM] added /etc/dbus-1/system.d/49-oneui-switcher-bluez.conf so '${_guser}' can reach org.bluez"
+  else
+    echo "[PERM] added explicit org.bluez D-Bus allow for '${_guser}'"
+  fi
+}
+
 install_guest_helpers() {
   local _rootfs _guser
   _rootfs="$1"
@@ -747,6 +844,20 @@ sync_log_to_sdcard() {
   done
 }
 
+append_guest_daemon_log() {
+  local _rf
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+    [ -d "$_rf" ] || continue
+    echo ""
+    echo "--- GUEST DAEMONS LOG (${_rf}/tmp/oneui-daemons.log) ---"
+    if [ -s "${_rf}/tmp/oneui-daemons.log" ]; then
+      cat "${_rf}/tmp/oneui-daemons.log" 2>/dev/null || true
+    else
+      echo "(no guest daemon log)"
+    fi
+  done
+}
+
 append_zygone_log() {
   echo ""
   echo "--- ZYGONE LOG (${ZYGONE_DIR}/log) ---"
@@ -853,9 +964,25 @@ is_switcher_pid() {
 stop_guest_daemons() {
   # Stop daemons spawned inside guest rootfs so they do not hold mounts open
   # or fight Android's netd/wpa_supplicant when One UI comes back.
-  local _rf _pid _p _root
+  local _rf _pid _p _root _pf _exe
   for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+    # systemd-udevd pid files, in case an older run left a daemonized udevd.
+    for _pf in "${_rf}/run/udev/udevd.pid" "${_rf}/run/udevd.pid" "${_rf}/run/systemd/udevd.pid"; do
+      if [ -f "$_pf" ]; then
+        _pid="$(cat "$_pf" 2>/dev/null || true)"
+        case "$_pid" in
+          ''|*[!0-9]*) ;;
+          *)
+            if [ "$(readlink "/proc/${_pid}/root" 2>/dev/null || true)" = "$_rf" ]; then
+              kill -TERM "$_pid" 2>/dev/null || true
+            fi
+            ;;
+        esac
+        rm -f "$_pf"
+      fi
+    done
     if [ -f "${_rf}/run/oneui-daemons.pids" ]; then
+
       while IFS= read -r _pid; do
         [ -n "$_pid" ] || continue
         kill -TERM "$_pid" 2>/dev/null || true
@@ -872,6 +999,13 @@ stop_guest_daemons() {
       "${ROOTFS_DIR}/"*)
         kill -TERM "$_pid" 2>/dev/null || true
         ;;
+      '')
+        # Fallback only when /proc/<pid>/root cannot be read: udevd by executable name.
+        _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+        case "$_exe" in
+          */systemd-udevd|*/udevd) kill -TERM "$_pid" 2>/dev/null || true ;;
+        esac
+        ;;
     esac
   done
   sleep 1
@@ -883,6 +1017,13 @@ stop_guest_daemons() {
     case "$_root" in
       "${ROOTFS_DIR}/"*)
         kill -KILL "$_pid" 2>/dev/null || true
+        ;;
+      '')
+        # Fallback only when /proc/<pid>/root cannot be read: udevd by executable name.
+        _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+        case "$_exe" in
+          */systemd-udevd|*/udevd) kill -KILL "$_pid" 2>/dev/null || true ;;
+        esac
         ;;
     esac
   done
@@ -954,6 +1095,27 @@ kill_guest_desktops() {
   done
 }
 
+restore_ip_forward() {
+  local _rf _prev
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+    if [ -f "${_rf}/run/oneui-ip_forward.prev" ]; then
+      _prev="$(cat "${_rf}/run/oneui-ip_forward.prev" 2>/dev/null || true)"
+      case "$_prev" in
+        0|1)
+          if [ -w /proc/sys/net/ipv4/ip_forward ]; then
+            if echo "$_prev" > /proc/sys/net/ipv4/ip_forward 2>/dev/null; then
+              echo "[RESTORE] net.ipv4.ip_forward restored to ${_prev}"
+            else
+              echo "[RESTORE] WARNING: could not restore net.ipv4.ip_forward"
+            fi
+          fi
+          ;;
+      esac
+      rm -f "${_rf}/run/oneui-ip_forward.prev"
+    fi
+  done
+}
+
 restore_oneui() {
   if [ "$RESTORED_ONCE" -eq 1 ]; then
     return 0
@@ -962,6 +1124,7 @@ restore_oneui() {
   echo "[RESTORE] Restoring One UI at $(date -Iseconds 2>/dev/null || date)..."
   kill_guest_desktops TERM
   stop_guest_daemons
+  restore_ip_forward
   sleep 1
   kill_guest_desktops KILL
 
@@ -1231,7 +1394,7 @@ prepare_guest_dbus() {
 ensure_guest_packages() {
   # Install missing core hardware/network daemons while Android networking is
   # still up (before Zygone takeover). Non-fatal if offline.
-  local _rf="$1" _distro="$2" _stamp _need=0 _b
+  local _rf="$1" _distro="$2" _stamp _need=0 _b _to
   _stamp="${_rf}/var/lib/oneui-switcher-pkgs-0.2.0"
   [ -f "$_stamp" ] && return 0
   if [ "$_distro" = "prismos" ] && [ -x "${_rf}/usr/bin/apt-get" ]; then
@@ -1248,13 +1411,16 @@ ensure_guest_packages() {
       if [ ! -s "${_rf}/etc/resolv.conf" ]; then
         printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rf}/etc/resolv.conf"
       fi
-      if chroot "$_rf" /usr/bin/env -i PATH="$GUEST_PATH" HOME=/root DEBIAN_FRONTEND=noninteractive \
-          /bin/sh -c 'apt-get update -qq && apt-get install -y --no-install-recommends network-manager wpasupplicant dnsmasq-base modemmanager bluez upower geoclue-2.0 iio-sensor-proxy dconf-service dconf-cli libnotify-bin rfkill' 2>&1; then
+      # Bound apt so a slow mirror cannot hold the switch forever (10 minutes).
+      _to=""
+      if command -v timeout >/dev/null 2>&1; then _to="timeout 600"; fi
+      if $_to chroot "$_rf" /usr/bin/env -i PATH="$GUEST_PATH" HOME=/root DEBIAN_FRONTEND=noninteractive \
+          /bin/sh -c 'apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1 update -qq && apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1 install -y --no-install-recommends network-manager wpasupplicant dnsmasq-base modemmanager bluez upower geoclue-2.0 iio-sensor-proxy dconf-service dconf-cli libnotify-bin rfkill' 2>&1; then
         mkdir -p "${_rf}/var/lib"
         touch "$_stamp"
         echo "[PKGS] PrismOS daemon packages installed."
       else
-        echo "[PKGS] WARNING: Could not install PrismOS packages (offline or apt error); continuing."
+        echo "[PKGS] WARNING: Could not install PrismOS packages (offline, apt error, or timed out after 600 s); continuing."
       fi
     else
       mkdir -p "${_rf}/var/lib"
@@ -1325,7 +1491,8 @@ sleep 1
 
 for _u in /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd /sbin/udevd /usr/bin/udevd; do
   if [ -x "$_u" ]; then
-    start_bg udevd "$_u" --daemon
+    # No --daemon: that forks and the recorded pid would be the parent that exits.
+    start_bg udevd "$_u"
     if command -v udevadm >/dev/null 2>&1; then
       udevadm trigger --subsystem-match=net --subsystem-match=power_supply --subsystem-match=rfkill --subsystem-match=bluetooth --subsystem-match=iio >> "$LOG" 2>&1 || true
     fi
@@ -1337,6 +1504,9 @@ if command -v rfkill >/dev/null 2>&1; then
   rfkill unblock all >> "$LOG" 2>&1 || true
 fi
 
+if [ -r /proc/sys/net/ipv4/ip_forward ] && [ ! -f /run/oneui-ip_forward.prev ]; then
+  cat /proc/sys/net/ipv4/ip_forward > /run/oneui-ip_forward.prev 2>/dev/null || true
+fi
 if [ -w /proc/sys/net/ipv4/ip_forward ]; then
   echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
 fi
@@ -1402,6 +1572,30 @@ for _iio in /usr/libexec/iio-sensor-proxy /usr/sbin/iio-sensor-proxy; do
 done
 
 echo "[DAEMON] guest services started" >> "$LOG"
+sleep 3
+{
+  echo ""
+  echo "--- HARDWARE SUMMARY ---"
+  echo "$ nmcli device"
+  if command -v nmcli >/dev/null 2>&1; then timeout 10 nmcli device 2>&1 || true; else echo "(nmcli not installed)"; fi
+  echo "$ rfkill list"
+  if command -v rfkill >/dev/null 2>&1; then timeout 10 rfkill list 2>&1 || true; else echo "(rfkill not installed)"; fi
+  echo "$ upower -d"
+  if command -v upower >/dev/null 2>&1; then
+    timeout 10 upower -d 2>&1 || { echo "$ upower -e"; timeout 10 upower -e 2>&1 || true; }
+  else
+    echo "(upower not installed)"
+  fi
+  echo "$ ls /sys/class/bluetooth"
+  ls -l /sys/class/bluetooth 2>&1 || true
+  echo "$ ls /sys/bus/iio/devices"
+  ls -l /sys/bus/iio/devices 2>&1 || true
+  echo "$ ls /sys/class/video4linux"
+  ls -l /sys/class/video4linux 2>&1 || true
+  echo "$ ls /sys/class/power_supply"
+  ls /sys/class/power_supply 2>&1 || true
+  echo "--- END HARDWARE SUMMARY ---"
+} >> "$LOG" 2>&1
 EOF
   chmod 755 "${_rf}/tmp/oneui-start-daemons.sh"
 }
@@ -1420,6 +1614,7 @@ daemon_cleanup() {
       rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
     fi
   fi
+  append_guest_daemon_log
   append_zygone_log
   if [ -n "${DAEMON_LOG_FILE:-}" ]; then
     sync_log_to_sdcard "$DAEMON_LOG_FILE"
@@ -1545,6 +1740,7 @@ EOF
 
   prepare_guest_ids "$_rootfs" "$_distro"
   _guid="$(guest_uid_of "$_rootfs" "$_guser")"
+  configure_guest_permissions "$_rootfs" "$_guser"
   chown "${_guid}:${_guid}" "${_rootfs}/run/user/${_guid}" 2>/dev/null || true
   install_guest_helpers "$_rootfs" "$_guser"
 
@@ -1662,6 +1858,7 @@ cmd_switch() {
         warn "Cleaning up stale switch process (pid ${_oldpid}) left over from a previous session..."
         kill_guest_desktops TERM
         stop_guest_daemons
+        restore_ip_forward
         kill -TERM "$_oldpid" 2>/dev/null || true
         sleep 1
         kill_guest_desktops KILL

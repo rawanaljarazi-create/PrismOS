@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.2.0 (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.2.1 beta (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.0/oneui-switcher.sh | su -c sh
+curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.2.1/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -56,6 +56,18 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 - The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
 - During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
+
+## 0.2.1 beta fixes
+
+- Polkit rule `/etc/polkit-1/rules.d/49-oneui-switcher.rules` lets the guest user (Nura `user`, PrismOS `prism`) control NetworkManager, ModemManager, UPower, Bluetooth, GeoClue and iio-sensor-proxy even though the guest has no logind session. The user is added to the `bluetooth`, `netdev` and `plugdev` groups where those groups exist, and an explicit D-Bus allow for `org.bluez` is installed.
+- The switch diagnostic log now includes the guest daemon log `/tmp/oneui-daemons.log`, which ends with a hardware summary (`nmcli device`, `rfkill list`, `upower -d`, Bluetooth, IIO sensor and camera sysfs listings).
+- `systemd-udevd` is started in the foreground, so the recorded pid is the real daemon, and stopping guest daemons also checks udev pid files.
+- The PrismOS `apt-get` install is limited to 10 minutes.
+- `net.ipv4.ip_forward` is restored to its previous value when returning to One UI.
+
+## Known limits
+
+Mobile data, Bluetooth, GPS, gyroscope, and the built-in camera depend on Android-only drivers on the stock kernel, so standard Linux daemons cannot drive them without Android HAL bridges or a custom kernel.
 
 ## 0.2.0 fixes
 
