@@ -143,7 +143,7 @@ public class PrismVmService extends Service {
                 cmd.add("-drive"); cmd.add("file=" + iso.getAbsolutePath() + ",if=virtio,media=cdrom,readonly=on");
                 cmd.add("-device"); cmd.add("virtio-gpu-pci,xres=540,yres=960");
                 cmd.add("-device"); cmd.add("qemu-xhci");
-                cmd.add("-device"); cmd.add("usb-tablet");
+                cmd.add("-device"); cmd.add("virtio-tablet-pci");
                 cmd.add("-device"); cmd.add("usb-kbd");
                 cmd.add("-netdev"); cmd.add("user,id=net0");
                 cmd.add("-device"); cmd.add("virtio-net-pci,netdev=net0");

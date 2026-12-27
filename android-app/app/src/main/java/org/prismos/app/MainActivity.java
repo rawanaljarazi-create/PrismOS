@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
         root.setPadding(36, 56, 36, 36);
 
         TextView title = new TextView(this);
-        title.setText("PrismOS v0.4.0");
+        title.setText("PrismOS v0.4.1");
         title.setTextColor(Color.WHITE);
         title.setTextSize(26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -131,7 +131,7 @@ public class MainActivity extends Activity {
         root.addView(scroll);
 
         setContentView(root);
-        log("PrismOS v0.4.0 ready. Bundled upstream QEMU 11.1.4 (aarch64) — no root or KVM needed.");
+        log("PrismOS v0.4.1 ready. Bundled upstream QEMU 11.1.4 (aarch64) — no root or KVM needed.");
         refreshUi();
     }
 
@@ -161,7 +161,7 @@ public class MainActivity extends Activity {
     private void startImageDownload() {
         downloading = true;
         vmActionBtn.setEnabled(false);
-        log("[VM] Downloading ARM64 guest image (~381 MB) from GitHub release prismos-v0.4.0...");
+        log("[VM] Downloading ARM64 guest image (~381 MB) from GitHub release prismos-v0.4.1...");
         new Thread(() -> {
             try {
                 VmImageManager.downloadAndInstall(this, (stage, done, total) -> uiHandler.post(() -> {
