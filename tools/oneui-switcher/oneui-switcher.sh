@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.1.3"
+VERSION="0.1.4"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -805,8 +805,7 @@ watch_android_return() {
   while :; do
     if [ -f "${_rootfs}/run/oneui-switcher-return" ] || [ -f "${STATE_DIR}/return-requested" ]; then
       echo "[WATCH] Return to One UI requested."
-      pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
-      pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
+      kill_guest_desktops TERM
       return 0
     fi
     if android_ui_running; then
@@ -814,8 +813,7 @@ watch_android_return() {
         sleep 2
         if android_ui_running; then
           echo "[WATCH] Android UI is running again; stopping the guest."
-          pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
-          pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
+          kill_guest_desktops TERM
           return 0
         fi
       fi
@@ -827,16 +825,44 @@ watch_android_return() {
 }
 
 RESTORED_ONCE=0
+kill_guest_desktops() {
+  # Stop guest phoc/phosh by executable path. Do not use pkill -f: a pattern
+  # can match this switcher, and SIGTERM then aborts restore.
+  local _sig="${1:-TERM}" _p _pid _exe _cmd
+  for _p in /proc/[0-9]*; do
+    _pid="${_p#/proc/}"
+    [ "$_pid" = "$$" ] && continue
+    [ "$_pid" = "$PPID" ] && continue
+    _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
+    _cmd="$(tr '\0' ' ' < "${_p}/cmdline" 2>/dev/null || true)"
+    case "$_exe $_cmd" in
+      *oneui-switcher*) continue ;;
+    esac
+    case "$_exe" in
+      */phoc|*/phosh)
+        kill "-${_sig}" "$_pid" 2>/dev/null || true
+        continue
+        ;;
+    esac
+    case "$_cmd" in
+      /usr/bin/phoc*|*/usr/bin/phoc\ *|/usr/libexec/phosh*|*/usr/libexec/phosh\ *)
+        kill "-${_sig}" "$_pid" 2>/dev/null || true
+        ;;
+    esac
+  done
+}
+
 restore_oneui() {
   if [ "$RESTORED_ONCE" -eq 1 ]; then
     return 0
   fi
-  RESTORED_ONCE=1
+  # Ignore termination while restoring. Mark complete only at the end so a
+  # later cleanup can finish if this attempt is interrupted.
+  trap '' TERM INT
   echo "[RESTORE] Restoring One UI at $(date -Iseconds 2>/dev/null || date)..."
-  pkill -TERM -f "/usr/libexec/phosh" 2>/dev/null || true
-  pkill -TERM -f "/usr/bin/phoc" 2>/dev/null || true
+  kill_guest_desktops TERM
   sleep 1
-  pkill -KILL -f "/usr/bin/phoc" 2>/dev/null || true
+  kill_guest_desktops KILL
 
   unmount_guest "${ROOTFS_DIR}/nura" || echo "[RESTORE] WARNING: nura mounts remain"
   unmount_guest "${ROOTFS_DIR}/prismos" || echo "[RESTORE] WARNING: prismos mounts remain"
@@ -853,7 +879,19 @@ restore_oneui() {
   fi
 
   rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested" "${STATE_DIR}/hwkey.pid" "${STATE_DIR}/daemon.pid"
+  RESTORED_ONCE=1
   echo "[RESTORE] One UI restore sequence complete."
+}
+
+bind_mount() {
+  # Bind $1 onto $2. Android toybox accepts -o bind; try that first, then --bind.
+  local _src="$1" _dst="$2" _err
+  _err="$(mount -o bind "$_src" "$_dst" 2>&1)" && return 0
+  if mount --bind "$_src" "$_dst" 2>/dev/null; then
+    return 0
+  fi
+  echo "[MOUNT] bind ${_src} -> ${_dst} failed: ${_err}"
+  return 1
 }
 
 mounts_are_private() {
@@ -862,72 +900,185 @@ mounts_are_private() {
 }
 
 make_mounts_private() {
-  local _m
+  local _m _bb _err _line
+  _try_private() {
+    _err="$("$@" 2>&1)" || true
+    if mounts_are_private; then
+      echo "[RUNTIME] Mount namespace is private ($*)."
+      return 0
+    fi
+    [ -n "$_err" ] && echo "[RUNTIME] $* failed: ${_err}"
+    return 1
+  }
   for _m in /system/bin/mount /bin/mount; do
     [ -x "$_m" ] || continue
-    "$_m" --make-rprivate / >/dev/null 2>&1 || true
-    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} --make-rprivate /)."; return 0; }
-    # Android toybox rejects '/' as a mount point unless a source is given.
-    "$_m" -o rprivate none / >/dev/null 2>&1 || true
-    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} -o rprivate none /)."; return 0; }
-    "$_m" -o rprivate / >/dev/null 2>&1 || true
-    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (${_m} -o rprivate /)."; return 0; }
+    _try_private "$_m" --make-rprivate / && return 0
+    _try_private "$_m" -o rprivate none / && return 0
+    _try_private "$_m" -o rprivate / / && return 0
+    _try_private "$_m" -o rprivate / && return 0
+    _try_private "$_m" --make-rprivate none / && return 0
   done
-  if command -v busybox >/dev/null 2>&1; then
-    busybox mount -o rprivate / >/dev/null 2>&1 || true
-    mounts_are_private && { echo "[RUNTIME] Mount namespace is private (busybox)."; return 0; }
-  fi
+  for _bb in "$(command -v busybox 2>/dev/null)" /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /system/xbin/busybox; do
+    [ -n "$_bb" ] && [ -x "$_bb" ] || continue
+    _try_private "$_bb" mount -o rprivate / && return 0
+    _try_private "$_bb" mount --make-rprivate / && return 0
+  done
+  _line="$(awk '$5 == "/" { print; exit }' /proc/self/mountinfo 2>/dev/null || true)"
   echo "[RUNTIME] Could not mark mounts private; guest /dev is a separate tmpfs so nothing is mounted onto Android's /dev."
+  [ -n "$_line" ] && echo "[RUNTIME] root mountinfo: ${_line}"
   return 1
 }
 
-bind_dev_node() {
-  # $1 rootfs, $2 node name. Bind the host device into the guest tmpfs /dev.
-  local _rf="$1" _n="$2"
-  [ -e "/dev/${_n}" ] || return 0
-  if [ -d "/dev/${_n}" ]; then
+dev_hex_to_dec() {
+  # stat %t/%T are hex. Strip a leading 0x if a tool prints one.
+  local _h="$1"
+  _h="${_h#0x}"
+  _h="${_h#0X}"
+  printf '%d' "0x${_h}" 2>/dev/null || echo ""
+}
+
+make_guest_node() {
+  # $1 rootfs, $2 node name.
+  # Recreate the host character device with mknod. Do not leave a regular file:
+  # a failed bind used to leave an empty file, and the guest user then got
+  # "Permission denied" on /dev/null.
+  local _rf="$1" _n="$2" _src="/dev/$2" _maj _min _mode _uid _gid _dst _err
+  [ -c "$_src" ] || return 0
+  _dst="${_rf}/dev/${_n}"
+  rm -f "$_dst"
+  set -- $(stat -c '%t %T %a %u %g' "$_src" 2>/dev/null)
+  _maj="$(dev_hex_to_dec "${1:-}")"
+  _min="$(dev_hex_to_dec "${2:-}")"
+  _mode="${3:-666}"
+  _uid="${4:-0}"
+  _gid="${5:-0}"
+  if [ -n "$_maj" ] && [ -n "$_min" ]; then
+    _err="$(mknod -m "$_mode" "$_dst" c "$_maj" "$_min" 2>&1)" || true
+    if [ -c "$_dst" ]; then
+      chown "${_uid}:${_gid}" "$_dst" 2>/dev/null || true
+      chmod "$_mode" "$_dst" 2>/dev/null || true
+      return 0
+    fi
+    [ -n "$_err" ] && echo "[DEV] mknod /dev/${_n} failed: ${_err}"
+  else
+    echo "[DEV] Could not read major/minor of /dev/${_n}"
+  fi
+  rm -f "$_dst"
+  # Bind fallback. Create the mount point only as an empty file if bind needs it,
+  # and delete it if the bind does not turn it into a device.
+  : > "$_dst"
+  if bind_mount "$_src" "$_dst" && [ -c "$_dst" ]; then
     return 0
   fi
-  [ -n "$_rf" ] && rm -rf "${_rf:?}/dev/${_n}"
-  : > "${_rf}/dev/${_n}"
-  mount --bind "/dev/${_n}" "${_rf}/dev/${_n}" 2>/dev/null || echo "[DEV] Could not bind /dev/${_n}"
+  rm -f "$_dst"
+  echo "[DEV] Could not create /dev/${_n}"
+  return 1
+}
+
+guest_dev_ok() {
+  # Essential nodes must be character devices, and the guest user must be able
+  # to open /dev/null. Root can write a 0644 regular file; the guest user cannot.
+  local _rf="$1" _user="$2" _n _bad=0
+  for _n in null zero random urandom; do
+    if [ ! -c "${_rf}/dev/${_n}" ]; then
+      echo "[DEV] /dev/${_n} is not a character device in the guest."
+      ls -l "${_rf}/dev/${_n}" 2>&1 | sed 's/^/[DEV] /' || true
+      _bad=1
+    fi
+  done
+  if [ ! -d "${_rf}/dev/shm" ]; then
+    echo "[DEV] guest /dev/shm is missing."
+    _bad=1
+  fi
+  if [ "$_bad" -eq 0 ] && [ -n "$_user" ] && [ -x "${_rf}/usr/bin/su" -o -x "${_rf}/bin/su" ]; then
+    if ! chroot "$_rf" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        /bin/sh -c 'su -s /bin/sh "$1" -c "echo ok >/dev/null && dd if=/dev/zero bs=1 count=1 >/dev/null 2>&1 && test -w /dev/shm"' sh "$_user" >/dev/null 2>&1; then
+      # su may be missing or named differently; fall back to permission bits.
+      if [ ! -w "${_rf}/dev/null" ]; then
+        echo "[DEV] guest /dev/null is not writable."
+        _bad=1
+      fi
+      _mode="$(stat -c '%a' "${_rf}/dev/null" 2>/dev/null || echo 0)"
+      case "$_mode" in
+        *6|*7) ;;
+        *)
+          echo "[DEV] guest user cannot write /dev/null (mode ${_mode})."
+          _bad=1
+          ;;
+      esac
+    fi
+  fi
+  [ "$_bad" -eq 0 ]
+}
+
+fallback_bind_host_dev() {
+  local _rf="$1"
+  echo "[DEV] Falling back to binding Android /dev, then adding /dev/shm."
+  # Drop the guest tmpfs if it is mounted, so the bind replaces it.
+  umount "${_rf}/dev/shm" 2>/dev/null || true
+  umount "${_rf}/dev/pts" 2>/dev/null || true
+  umount "${_rf}/dev" 2>/dev/null || true
+  mkdir -p "${_rf}/dev"
+  if ! bind_mount /dev "${_rf}/dev"; then
+    echo "[DEV] Could not bind Android /dev."
+    return 1
+  fi
+  mkdir -p "${_rf}/dev/shm" "${_rf}/dev/pts"
+  mount -t tmpfs -o mode=1777 tmpfs "${_rf}/dev/shm" 2>/dev/null || chmod 1777 "${_rf}/dev/shm" 2>/dev/null || true
+  chmod 1777 "${_rf}/dev/shm" 2>/dev/null || true
+  return 0
 }
 
 setup_guest_dev() {
   # Give the guest its own tmpfs /dev. Binding Android's /dev hid /dev/shm
   # (Android has none), and wlroots needs shm for keymaps.
-  local _rf="$1" _n
+  local _rf="$1" _user="${2:-}" _n
   mkdir -p "${_rf}/dev"
   if ! mount -t tmpfs -o mode=755,nosuid tmpfs "${_rf}/dev"; then
-    echo "[DEV] tmpfs on guest /dev failed; falling back to bind of /dev plus shm after it."
-    mount --bind /dev "${_rf}/dev"
-    mkdir -p "${_rf}/dev/shm" "${_rf}/dev/pts"
-    mount -t tmpfs -o mode=1777 tmpfs "${_rf}/dev/shm" 2>/dev/null || chmod 1777 "${_rf}/dev/shm"
-    mount --bind /dev/pts "${_rf}/dev/pts" 2>/dev/null || true
+    echo "[DEV] tmpfs on guest /dev failed."
+    fallback_bind_host_dev "$_rf" || return 1
+    guest_dev_ok "$_rf" "$_user" || return 1
+    ls -l "${_rf}/dev" "${_rf}/dev/shm" 2>&1 | sed 's/^/[DEV] /' || true
     return 0
   fi
   mkdir -p "${_rf}/dev/pts" "${_rf}/dev/shm"
-  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem; do
-    bind_dev_node "$_rf" "$_n"
+  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem uinput; do
+    make_guest_node "$_rf" "$_n" || true
   done
   ln -sf /proc/self/fd "${_rf}/dev/fd"
   ln -sf /proc/self/fd/0 "${_rf}/dev/stdin"
   ln -sf /proc/self/fd/1 "${_rf}/dev/stdout"
   ln -sf /proc/self/fd/2 "${_rf}/dev/stderr"
-  if [ -e /dev/ptmx ] && [ ! -e "${_rf}/dev/ptmx" ]; then
-    ln -sf pts/ptmx "${_rf}/dev/ptmx"
-  fi
   mount -t devpts -o mode=0620,ptmxmode=0666,newinstance devpts "${_rf}/dev/pts" 2>/dev/null \
     || mount -t devpts -o mode=0620 devpts "${_rf}/dev/pts" 2>/dev/null \
-    || mount --bind /dev/pts "${_rf}/dev/pts" 2>/dev/null \
+    || bind_mount /dev/pts "${_rf}/dev/pts" 2>/dev/null \
     || echo "[DEV] Could not mount devpts"
-  if [ -e "${_rf}/dev/pts/ptmx" ] && [ ! -c "${_rf}/dev/ptmx" ]; then
+  if [ -c "${_rf}/dev/pts/ptmx" ] && [ ! -c "${_rf}/dev/ptmx" ]; then
     rm -f "${_rf}/dev/ptmx"
     ln -sf pts/ptmx "${_rf}/dev/ptmx"
+  elif [ ! -c "${_rf}/dev/ptmx" ] && [ -c /dev/ptmx ]; then
+    make_guest_node "$_rf" ptmx || true
   fi
   mount -t tmpfs -o mode=1777 tmpfs "${_rf}/dev/shm" || echo "[DEV] Could not mount guest /dev/shm"
   chmod 1777 "${_rf}/dev/shm" 2>/dev/null || true
+  # Never leave empty regular files where a device node should be.
+  for _n in null zero full random urandom tty ptmx fuse binder hwbinder vndbinder ashmem uinput; do
+    if [ -f "${_rf}/dev/${_n}" ] && [ ! -c "${_rf}/dev/${_n}" ] && [ ! -L "${_rf}/dev/${_n}" ]; then
+      echo "[DEV] Removing leftover regular file /dev/${_n}"
+      rm -f "${_rf}/dev/${_n}"
+    fi
+  done
+  if ! guest_dev_ok "$_rf" "$_user"; then
+    fallback_bind_host_dev "$_rf" || return 1
+  fi
+  if ! guest_dev_ok "$_rf" "$_user"; then
+    echo "[DEV] Guest /dev is still unusable."
+    ls -l "${_rf}/dev" 2>&1 | sed 's/^/[DEV] /' || true
+    return 1
+  fi
+  echo "[DEV] Guest /dev verified."
   ls -l "${_rf}/dev" "${_rf}/dev/shm" 2>&1 | sed 's/^/[DEV] /' || true
+  return 0
 }
 
 prepare_guest_dbus() {
@@ -955,7 +1106,14 @@ daemon_cleanup() {
   if [ -n "${DAEMON_WATCH_PID:-}" ]; then kill "$DAEMON_WATCH_PID" 2>/dev/null || true; fi
   if [ -n "${DAEMON_SYNC_PID:-}" ]; then kill "$DAEMON_SYNC_PID" 2>/dev/null || true; fi
   if [ "${DAEMON_ACTIVE:-0}" = "1" ]; then
-    restore_oneui
+    if [ "${DAEMON_TOOK_OVER:-0}" = "1" ]; then
+      restore_oneui
+    else
+      echo "[RESTORE] One UI was not stopped; unmounting guest only."
+      unmount_guest "${ROOTFS_DIR}/nura" || true
+      unmount_guest "${ROOTFS_DIR}/prismos" || true
+      rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
+    fi
   fi
   append_zygone_log
   if [ -n "${DAEMON_LOG_FILE:-}" ]; then
@@ -1017,9 +1175,21 @@ daemon_switch() {
   DAEMON_SYNC_PID=""
   DAEMON_LOG_FILE="$_log_file"
   DAEMON_ACTIVE=1
+  DAEMON_TOOK_OVER=0
   trap 'daemon_cleanup' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+
+  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" \
+           "${_rootfs}/run/dbus" "${_rootfs}/run/zygone" \
+           "${_rootfs}/run/user/${_guid}" "${_rootfs}/tmp"
+  bind_mount /proc "${_rootfs}/proc" 2>/dev/null || mount -t proc proc "${_rootfs}/proc"
+  bind_mount /sys "${_rootfs}/sys" 2>/dev/null || mount -t sysfs sysfs "${_rootfs}/sys"
+  if ! setup_guest_dev "$_rootfs" "$_guser"; then
+    echo "[ERR] Guest /dev is not usable. Not stopping One UI."
+    DAEMON_TOOK_OVER=0
+    exit 1
+  fi
 
   echo "[DISPLAY] Starting Zygone daemon..."
   if ! "$ZYGONE_BIN" daemon 2>&1; then
@@ -1042,14 +1212,9 @@ daemon_switch() {
   fi
   chmod 777 "$ZYGONE_GUEST" 2>/dev/null || true
   chmod 666 "${ZYGONE_GUEST}/wayland-0" 2>/dev/null || true
+  DAEMON_TOOK_OVER=1
   echo "[DISPLAY] Zygone takeover accepted; socket at ${ZYGONE_GUEST}/wayland-0"
 
-  mkdir -p "${_rootfs}/proc" "${_rootfs}/sys" "${_rootfs}/dev" \
-           "${_rootfs}/run/dbus" "${_rootfs}/run/zygone" \
-           "${_rootfs}/run/user/${_guid}" "${_rootfs}/tmp"
-  mount --bind /proc "${_rootfs}/proc" 2>/dev/null || mount -t proc proc "${_rootfs}/proc"
-  mount --bind /sys "${_rootfs}/sys" 2>/dev/null || mount -t sysfs sysfs "${_rootfs}/sys"
-  setup_guest_dev "$_rootfs"
   prepare_guest_dbus "$_rootfs"
   chmod 1777 "${_rootfs}/tmp"
   mkdir -p "${_rootfs}/etc/phosh"
@@ -1063,7 +1228,7 @@ EOF
   chown "${_guid}:${_guid}" "${_rootfs}/run/user/${_guid}"
   chmod 700 "${_rootfs}/run/user/${_guid}"
   if [ -d "$ZYGONE_GUEST" ]; then
-    mount --bind "$ZYGONE_GUEST" "${_rootfs}/run/zygone"
+    bind_mount "$ZYGONE_GUEST" "${_rootfs}/run/zygone"
   fi
 
   prepare_guest_ids "$_rootfs" "$_distro"
@@ -1106,9 +1271,10 @@ EOF
   echo "[GUEST] Launching real Phosh desktop for ${_distro} as user '${_guser}' (UID ${_guid}) via ${_runtime}..."
   sync_log_to_sdcard "$_log_file"
 
-  watch_android_return "$_rootfs" &
+  ( trap - EXIT; watch_android_return "$_rootfs" ) &
   DAEMON_WATCH_PID=$!
   (
+    trap - EXIT
     while sleep 5; do
       sync_log_to_sdcard "$DAEMON_LOG_FILE"
     done

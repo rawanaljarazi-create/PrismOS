@@ -1,4 +1,4 @@
-# One UI Linux Switcher 0.1.3 (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.1.4 (Nura 26.12 & PrismOS 0.4.2 ARM64)
 
 Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
 
@@ -7,7 +7,7 @@ Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / A
 Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
 
 ```sh
-curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.3/oneui-switcher.sh | su -c sh
+curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.4/oneui-switcher.sh | su -c sh
 ```
 
 The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
@@ -56,6 +56,14 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 - The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
 - During a Zygone takeover Android's network daemon is stopped. The guest does not start its own Wi-Fi stack, so network access inside the desktop may be unavailable until One UI returns.
 - The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
+
+## 0.1.4 fixes
+
+- Guest device nodes are created with `mknod`, using the host major/minor and permissions, instead of a placeholder file plus a bind mount. A failed bind no longer leaves an empty regular file, which made the guest user get Permission denied on `/dev/null`.
+- Bind mounts try `mount -o bind` and then `mount --bind`.
+- `/dev` is set up and checked before Zygone takeover. If the essential nodes are not character devices the guest user can use, the switcher binds Android's `/dev` and adds `/dev/shm`. If that is still unusable, it exits without stopping One UI.
+- Private mount propagation logs the mount error and tries toybox and busybox syntaxes.
+- Restore ignores SIGTERM, stops phoc and phosh by executable instead of `pkill -f`, and records completion only after One UI restore finishes. Background watchers clear the EXIT trap.
 
 ## 0.1.3 fixes
 
