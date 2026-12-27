@@ -59,6 +59,10 @@ Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw`
 
 ## 0.1.3 fixes
 
-- Function variables are `local`, so installing a distro no longer extracts the Zygone zip into `rootfs/storage/emulated/0/Download/oneui-switcher-logs`.
-- On the next run, a valid PrismOS or Nura tree left in that stray directory is moved into `rootfs/prismos` or `rootfs/nura` and finished (uid remap and helpers). An incomplete stray directory is removed without following mounts.
-- PrismOS user `prism` (uid 1000, Android AID_SYSTEM) is remapped to a free high uid, same as Nura.
+- The guest gets its own tmpfs `/dev`, with `/dev/shm`, `/dev/pts`, and the standard device nodes. Binding Android's `/dev` had hidden `/dev/shm`, and phoc then failed to allocate the keymap.
+- The mount namespace is made private with commands Android toybox accepts, and diagnostics are written once.
+- System dbus errors are logged, and stale pid files are removed.
+- gvfs FUSE is disabled with `GIO_USE_VFS=local` and `GVFS_DISABLE_FUSE=1`.
+- One UI restore uses global trap state, so mksh does not skip it after the switch function returns. The log is copied out every 5 seconds while the guest runs.
+- phoc starts with scale 3 for the nested Wayland output on a 1080x2340 screen.
+- If a remapped guest user's home is owned by a different high uid, ownership is corrected.
