@@ -79,9 +79,9 @@ public class PrismVmService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        int ramMb = intent != null ? intent.getIntExtra(EXTRA_RAM_MB, 1280) : 1280;
+        int ramMb = intent != null ? intent.getIntExtra(EXTRA_RAM_MB, 2048) : 2048;
         if (ramMb < 768) ramMb = 768;
-        if (ramMb > 2048) ramMb = 2048;
+        if (ramMb > 3072) ramMb = 3072;
 
         startForeground(2, buildNotification("PrismOS ARM64 VM running (" + ramMb + " MB RAM)"));
         if (!running.get()) {
@@ -134,8 +134,8 @@ public class PrismVmService extends Service {
                 cmd.add("-L"); cmd.add(qemuDataDir.getAbsolutePath());
                 cmd.add("-machine"); cmd.add("virt");
                 cmd.add("-cpu"); cmd.add("cortex-a53");
-                cmd.add("-accel"); cmd.add("tcg,thread=multi");
-                cmd.add("-smp"); cmd.add("2");
+                cmd.add("-accel"); cmd.add("tcg,thread=multi,tb-size=128");
+                cmd.add("-smp"); cmd.add("4");
                 cmd.add("-m"); cmd.add(String.valueOf(ramMb));
                 cmd.add("-kernel"); cmd.add(vmlinuz.getAbsolutePath());
                 cmd.add("-initrd"); cmd.add(initrd.getAbsolutePath());

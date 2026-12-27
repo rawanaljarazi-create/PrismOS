@@ -195,7 +195,9 @@ public class RfbClient {
                             throw new IOException("Unsupported RFB encoding: " + enc);
                         }
                     }
-                    listener.onFrameUpdated(framebuffer);
+                    if (numRects > 0) {
+                        listener.onFrameUpdated(framebuffer);
+                    }
                     requestUpdate(true);
                 } else if (msgType == 1) { // SetColourMapEntries
                     in.readUnsignedByte();

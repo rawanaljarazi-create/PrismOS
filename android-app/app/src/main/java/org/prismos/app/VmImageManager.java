@@ -16,7 +16,7 @@ import java.util.zip.ZipInputStream;
 
 public class VmImageManager {
     public static final String VM_IMAGE_URL =
-            "https://github.com/rawanaljarazi-create/PrismOS/releases/download/prismos-v0.4.1/prismos-0.4.1-arm64-vm.zip";
+            "https://github.com/rawanaljarazi-create/PrismOS/releases/download/prismos-v0.4.2/prismos-0.4.2-arm64-vm.zip";
     public static final String VM_IMAGE_SHA256 =
             "09726dbc9e7984dbe1db413d483f774a6448e422d3ce0bd848f2443046908bed";
 
@@ -140,7 +140,7 @@ public class VmImageManager {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(20000);
             conn.setReadTimeout(60000);
-            conn.setRequestProperty("User-Agent", "PrismOS-Android/0.4.1");
+            conn.setRequestProperty("User-Agent", "PrismOS-Android/0.4.2");
             int code = conn.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");

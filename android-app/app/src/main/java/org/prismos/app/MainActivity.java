@@ -1,6 +1,9 @@
 package org.prismos.app;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -31,8 +34,10 @@ public class MainActivity extends Activity {
     private TextView logView;
     private Button toggleVpnBtn;
 
-    private final int[] ramChoices = {1024, 1280, 1536};
-    private int ramIndex = 1; // 1280 MB default (tuned for 4 GB phones like Galaxy A22)
+    private static final String PREFS = "prismos";
+    private static final String PREF_RAM_MB = "guest_ram_mb";
+    private final int[] ramChoices = {1536, 2048, 2560, 3072};
+    private int ramIndex = 1; // 2048 MB default for 4 GB phones like the Galaxy A22
     private volatile boolean downloading = false;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -54,7 +59,7 @@ public class MainActivity extends Activity {
         root.setPadding(36, 56, 36, 36);
 
         TextView title = new TextView(this);
-        title.setText("PrismOS v0.4.1");
+        title.setText("PrismOS v0.4.2");
         title.setTextColor(Color.WHITE);
         title.setTextSize(26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -82,8 +87,10 @@ public class MainActivity extends Activity {
 
         ramCycleBtn = new Button(this);
         ramCycleBtn.setTextSize(13);
+        ramIndex = loadRamIndex();
         ramCycleBtn.setOnClickListener(v -> {
             ramIndex = (ramIndex + 1) % ramChoices.length;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(PREF_RAM_MB, ramChoices[ramIndex]).apply();
             refreshUi();
         });
         root.addView(ramCycleBtn);
@@ -131,7 +138,7 @@ public class MainActivity extends Activity {
         root.addView(scroll);
 
         setContentView(root);
-        log("PrismOS v0.4.1 ready. Bundled upstream QEMU 11.1.4 (aarch64) — no root or KVM needed.");
+        log("PrismOS v0.4.2 ready. Bundled upstream QEMU 11.1.4 (aarch64) — no root or KVM needed.");
         refreshUi();
     }
 
@@ -161,7 +168,7 @@ public class MainActivity extends Activity {
     private void startImageDownload() {
         downloading = true;
         vmActionBtn.setEnabled(false);
-        log("[VM] Downloading ARM64 guest image (~381 MB) from GitHub release prismos-v0.4.1...");
+        log("[VM] Downloading ARM64 guest image (~381 MB) from GitHub release prismos-v0.4.2...");
         new Thread(() -> {
             try {
                 VmImageManager.downloadAndInstall(this, (stage, done, total) -> uiHandler.post(() -> {
@@ -293,4 +300,39 @@ public class MainActivity extends Activity {
     private void log(String line) {
         logView.append(line + "\n");
     }
+
+    private int loadRamIndex() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.contains(PREF_RAM_MB)) {
+            int saved = prefs.getInt(PREF_RAM_MB, 2048);
+            for (int i = 0; i < ramChoices.length; i++) {
+                if (ramChoices[i] == saved) return i;
+            }
+        }
+        return indexForMb(defaultRamMb());
+    }
+
+    private int defaultRamMb() {
+        long total = 0;
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        if (am != null) {
+            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(info);
+            total = info.totalMem;
+        }
+        // Advertised RAM is a bit lower than the marketing size because of reserved memory.
+        // Under ~5.5 GiB is treated as a 4 GB phone and defaults to 2048 MB.
+        double gib = total / (1024.0 * 1024.0 * 1024.0);
+        if (gib >= 7.5) return 3072;
+        if (gib >= 5.5) return 2560;
+        return 2048;
+    }
+
+    private int indexForMb(int mb) {
+        for (int i = 0; i < ramChoices.length; i++) {
+            if (ramChoices[i] == mb) return i;
+        }
+        return 1;
+    }
+
 }
