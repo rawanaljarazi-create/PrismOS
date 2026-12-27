@@ -23,10 +23,26 @@ SHIM_H="$OBJ_DIR/prism_ios_mir_shim.h"
 cat <<'SHIM' > "$SHIM_H"
 #ifndef PRISM_IOS_MIR_SHIM_H
 #define PRISM_IOS_MIR_SHIM_H
+#include <dlfcn.h>
 #include <stdio.h>
-/* iOS has no popen. The SDK already declares the pthread JIT write-protect calls. */
+#include <pthread.h>
+/* iOS has no popen. */
 #define popen(cmd, mode) ((FILE *)NULL)
 #define pclose(f) (0)
+/* pthread_jit_write_protect_np is declared but unavailable on iOS.
+   Include pthread.h first, then redirect later calls through dlsym. */
+static inline int prism_mir_jit_wp_supported(void) {
+    typedef int (*fn_t)(void);
+    fn_t fn = (fn_t)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+    return fn ? fn() : 0;
+}
+static inline void prism_mir_jit_wp_set(int enabled) {
+    typedef void (*fn_t)(int);
+    fn_t fn = (fn_t)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    if (fn) fn(enabled);
+}
+#define pthread_jit_write_protect_supported_np() prism_mir_jit_wp_supported()
+#define pthread_jit_write_protect_np(x) prism_mir_jit_wp_set((x))
 #endif
 SHIM
 
