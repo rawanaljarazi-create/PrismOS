@@ -1,5 +1,7 @@
 release-keys/*.key
 dist/rootfs-stage/
+dist/*.iso
+dist/*.squashfs
 qa-verify/**/OVMF_VARS.fd
 *.apk
 *.ipa

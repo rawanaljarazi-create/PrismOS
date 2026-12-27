@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Waydroid (Android)
+Comment=Launch Android container via upstream Waydroid
+Exec=foot -T "PrismOS Waydroid" bash -lc 'sudo /usr/local/bin/prism-android start && waydroid show-full-ui; echo ""; read -rp "Press Enter to close..."'
+Icon=phone
+Type=Application
+Categories=System;Utility;
+StartupNotify=true

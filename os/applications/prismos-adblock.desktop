@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=PrismOS AdBlock
+Comment=View live system-wide DNS AdBlock status and metrics
+Exec=foot -T "PrismOS AdBlock" bash -lc 'prism-ctl adblock status; echo ""; echo "--- Live /stats ---"; curl -s http://127.0.0.1:8053/stats; echo ""; echo ""; read -rp "Press Enter to close..."'
+Icon=security-high
+Type=Application
+Categories=Network;System;
+StartupNotify=true

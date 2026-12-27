@@ -1,7 +1,9 @@
 
 ============================================================
-  PrismOS v0.2.0 (Debian Trixie Linux + Real Runtimes)
+  PrismOS v0.3.0 (Debian Trixie + Phosh Wayland + Runtimes)
 ============================================================
+  - Desktop Environment : Phosh (wlroots/phoc + squeekboard)
+  - Live User           : prism / prism (passwordless sudo)
   - System-wide AdBlock : prism-adblockd (127.0.0.1:53 -> 1.1.1.1/9.9.9.9)
   - PC Runtime          : Wine 10.0 (prism-ctl pc <app.exe>)
   - Android Runtime     : Waydroid  (prism-ctl android init|start|status)

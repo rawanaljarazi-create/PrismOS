@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=PrismOS Terminal
+Comment=Lightweight Wayland terminal (foot)
+Exec=foot
+Icon=utilities-terminal
+Type=Application
+Categories=System;TerminalEmulator;
+StartupNotify=true

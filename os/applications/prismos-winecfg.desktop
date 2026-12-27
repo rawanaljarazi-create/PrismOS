@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Wine Config (PC Apps)
+Comment=Configure upstream Wine for Windows .exe apps
+Exec=winecfg
+Icon=preferences-system
+Type=Application
+Categories=System;Settings;
+StartupNotify=true
