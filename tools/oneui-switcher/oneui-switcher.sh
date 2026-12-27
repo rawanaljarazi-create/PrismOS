@@ -4,12 +4,14 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.1/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/releases/download/oneui-switcher-0.1.2/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
 
 set -u
+# local is supported by Android mksh and by dash.
+# shellcheck disable=SC3043
 
 # Root shells on Android (su -c) do not have Termux's PATH, so curl/unzip from
 # Termux are invisible. Put Android's own directories FIRST so start/stop/mount/
@@ -17,11 +19,11 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.1.1"
+VERSION="0.1.2"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.1/oneui-switcher.sh"
+SELF_URL="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-0.1.2/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -34,6 +36,7 @@ PRISM_TARBALL="prismos-0.4.2-arm64-rootfs.tar.gz"
 PRISM_URL="${RELEASE_BASE}/${PRISM_TARBALL}"
 PRISM_SHA256="1fe357e19a8f2d3f10e9114e46ad54f1a5cea8edfdd3e573d636e97364b8311a"
 PRISM_USER="prism"
+PRISM_UID="1000"
 
 ZYGONE_ZIP="zygone-v1.6.0-22575f1.zip"
 ZYGONE_URL="https://github.com/ravindu644/zygone/releases/download/v1.6.0/${ZYGONE_ZIP}"
@@ -87,6 +90,7 @@ err()   { printf '%s[ERR ]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 
 TTY_REPLY=""
 read_tty() {
+  local _prompt
   _prompt="$1"
   TTY_REPLY=""
   printf '%s' "$_prompt"
@@ -107,6 +111,7 @@ pause_tty() {
 }
 
 check_arch() {
+  local _arch
   _arch="$(uname -m 2>/dev/null || echo unknown)"
   case "$_arch" in
     aarch64|arm64) return 0 ;;
@@ -137,6 +142,7 @@ check_root() {
 }
 
 ensure_dirs() {
+  local _d _parent
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
   mkdir -p "$BIN_DIR" "$ROOTFS_DIR" "$CACHE_DIR" "$STATE_DIR" "$DATA_LOG_DIR"
   for _d in $PUBLIC_LOG_DIRS; do
@@ -148,8 +154,10 @@ ensure_dirs() {
 }
 
 self_install() {
+  local _self
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
   ensure_dirs
+  recover_stray_rootfs
   _self="$0"
   if [ -f "$_self" ] && [ "$_self" != "$SELF_BIN" ]; then
     # Run from a real file: install/update the installed copy from it.
@@ -185,6 +193,7 @@ self_install() {
 }
 
 verify_sha256() {
+  local _file _expected _got
   _file="$1"
   _expected="$2"
   if [ -z "$_expected" ]; then
@@ -210,6 +219,7 @@ verify_sha256() {
 }
 
 download_verified() {
+  local _url _dest _sha
   _url="$1"
   _dest="$2"
   _sha="$3"
@@ -269,11 +279,13 @@ detect_display_backend() {
 }
 
 is_distro_installed() {
+  local _d
   _d="$1"
   [ -d "${ROOTFS_DIR}/${_d}/usr/bin" ] && [ -x "${ROOTFS_DIR}/${_d}/usr/bin/phoc" ]
 }
 
 install_zygone() {
+  local _zip _tmp _found
   info "Installing Zygone v1.6.0 (native Android Wayland display + One UI takeover)..."
   _zip="${CACHE_DIR}/${ZYGONE_ZIP}"
   download_verified "$ZYGONE_URL" "$_zip" "$ZYGONE_SHA256" || return 1
@@ -313,6 +325,7 @@ guest_uid_of() {
 }
 
 android_uid_taken() {
+  local _u
   # True if an installed Android package owns this uid (packages.list: "pkg uid ...")
   _u="$1"
   if [ -r /data/system/packages.list ] && awk -v u="$_u" '$2 == u { f = 1 } END { exit !f }' /data/system/packages.list; then
@@ -322,6 +335,7 @@ android_uid_taken() {
 }
 
 chown_tree_id() {
+  local _rf _old _new _kind _fmt _id _p
   # $1 rootfs, $2 old id, $3 new id, $4 u|g. Uses -printf so toybox find works (no -uid).
   _rf="$1"; _old="$2"; _new="$3"; _kind="$4"
   if [ "$_kind" = "u" ]; then _fmt='%U'; else _fmt='%G'; fi
@@ -339,35 +353,42 @@ chown_tree_id() {
 }
 
 prepare_guest_ids() {
-  # Nura's user is uid/gid 10000. Android app uids start at 10000, so 10000 is
-  # normally an installed app. Sharing that uid would give the guest that app's
-  # identity, so move the guest user to a free high uid (61000+).
+  local _rf _d _user _old _cur _new _gid
+  # Nura's user is uid/gid 10000 (an Android app uid).
+  # PrismOS's user is uid/gid 1000 (Android AID_SYSTEM).
+  # Move the guest user to a free high uid (61000+) so it does not share an
+  # Android identity.
   _rf="$1"; _d="$2"
-  [ "$_d" = "nura" ] || return 0
-  _cur="$(guest_uid_of "$_rf" "$NURA_USER")"
+  case "$_d" in
+    nura) _user="$NURA_USER"; _old="$NURA_UID" ;;
+    prismos) _user="$PRISM_USER"; _old="${PRISM_UID:-1000}" ;;
+    *) return 0 ;;
+  esac
+  _cur="$(guest_uid_of "$_rf" "$_user")"
   [ -n "$_cur" ] || return 0
-  [ "$_cur" = "$NURA_UID" ] || return 0
-  if [ -r /data/system/packages.list ] && ! android_uid_taken "$NURA_UID"; then
-    info "Nura uid ${NURA_UID} is not used by an Android app; keeping it."
+  [ "$_cur" = "$_old" ] || return 0
+  if [ "$_d" = "nura" ] && [ -r /data/system/packages.list ] && ! android_uid_taken "$_old"; then
+    info "Nura uid ${_old} is not used by an Android app; keeping it."
     return 0
   fi
   _new="$NURA_SAFE_UID"
   while android_uid_taken "$_new" || grep -q ":x:${_new}:" "${_rf}/etc/passwd" 2>/dev/null || grep -q ":x:${_new}:" "${_rf}/etc/group" 2>/dev/null; do
     _new=$(( _new + 1 ))
   done
-  _gid="$(awk -F: -v u="$NURA_USER" '$1 == u { print $4; exit }' "${_rf}/etc/passwd")"
-  info "Nura uid ${NURA_UID} collides with Android app uids; remapping user '${NURA_USER}' to uid ${_new}..."
-  chown_tree_id "$_rf" "$NURA_UID" "$_new" u
-  if [ "$_gid" = "$NURA_UID" ]; then
-    chown_tree_id "$_rf" "$NURA_UID" "$_new" g
-    awk -F: -v OFS=: -v g="$NURA_UID" -v n="$_new" '$3 == g { $3 = n } { print }' "${_rf}/etc/group" > "${_rf}/etc/group.tmp" && mv "${_rf}/etc/group.tmp" "${_rf}/etc/group"
-    sed -i "s/^\(${NURA_USER}:[^:]*:[^:]*:\)${NURA_UID}:/\1${_new}:/" "${_rf}/etc/passwd"
+  _gid="$(awk -F: -v u="$_user" '$1 == u { print $4; exit }' "${_rf}/etc/passwd")"
+  info "${_d} uid ${_old} collides with an Android uid; remapping user '${_user}' to uid ${_new}..."
+  chown_tree_id "$_rf" "$_old" "$_new" u
+  if [ "$_gid" = "$_old" ]; then
+    chown_tree_id "$_rf" "$_old" "$_new" g
+    awk -F: -v OFS=: -v g="$_old" -v n="$_new" '$3 == g { $3 = n } { print }' "${_rf}/etc/group" > "${_rf}/etc/group.tmp" && mv "${_rf}/etc/group.tmp" "${_rf}/etc/group"
+    sed -i "s/^\(${_user}:[^:]*:[^:]*:\)${_old}:/\1${_new}:/" "${_rf}/etc/passwd"
   fi
-  sed -i "s/^\(${NURA_USER}:[^:]*:\)${NURA_UID}:/\1${_new}:/" "${_rf}/etc/passwd"
-  ok "Nura user '${NURA_USER}' now uid $(guest_uid_of "$_rf" "$NURA_USER")"
+  sed -i "s/^\(${_user}:[^:]*:\)${_old}:/\1${_new}:/" "${_rf}/etc/passwd"
+  ok "${_d} user '${_user}' now uid $(guest_uid_of "$_rf" "$_user")"
 }
 
 add_group_member() {
+  local _gf _gn _gg _gu
   # $1 group file, $2 group name, $3 gid, $4 user
   _gf="$1"; _gn="$2"; _gg="$3"; _gu="$4"
   [ -f "$_gf" ] || return 0
@@ -387,6 +408,7 @@ add_group_member() {
 }
 
 install_guest_helpers() {
+  local _rootfs _guser
   _rootfs="$1"
   _guser="${2:-}"
   mkdir -p "${_rootfs}/usr/local/bin" "${_rootfs}/etc/phosh"
@@ -416,7 +438,61 @@ if [ ! -e "${_rootfs}/etc/resolv.conf" ] || [ ! -s "${_rootfs}/etc/resolv.conf" 
 fi
 }
 
+recover_stray_rootfs() {
+  # 0.1.1 could extract a rootfs into rootfs/storage/... because ensure_dirs
+  # overwrote the distro name. Recover a valid PrismOS or Nura tree, otherwise
+  # remove the stray directory without crossing mounts.
+  local _stray _cand _phoc _kind _dest
+  _stray="${ROOTFS_DIR}/storage"
+  [ -d "$_stray" ] || return 0
+  if [ -n "$(mounts_under "$_stray")" ]; then
+    warn "Leaving ${_stray}: something is still mounted under it."
+    return 0
+  fi
+  _cand=""
+  _phoc="${_stray}/emulated/0/Download/oneui-switcher-logs/usr/bin/phoc"
+  if [ -x "$_phoc" ]; then
+    _cand="${_stray}/emulated/0/Download/oneui-switcher-logs"
+  else
+    _phoc="$(find "$_stray" -xdev -type f -name phoc 2>/dev/null | head -n 1)"
+    if [ -n "$_phoc" ]; then
+      _cand="$(dirname "$(dirname "$(dirname "$_phoc")")")"
+    fi
+  fi
+  _kind=""
+  if [ -n "$_cand" ] && [ -x "${_cand}/usr/bin/phoc" ]; then
+    if grep -q '^prism:' "${_cand}/etc/passwd" 2>/dev/null; then
+      _kind="prismos"
+    elif grep -q '^user:' "${_cand}/etc/passwd" 2>/dev/null; then
+      _kind="nura"
+    fi
+  fi
+  if [ -n "$_kind" ] && ! is_distro_installed "$_kind"; then
+    _dest="${ROOTFS_DIR}/${_kind}"
+    info "Recovering ${_kind} rootfs from stray path ${_cand}..."
+    if [ -e "$_dest" ]; then
+      safe_rm_rootfs "$_dest" || return 1
+    fi
+    if mv "$_cand" "$_dest"; then
+      prepare_guest_ids "$_dest" "$_kind"
+      if [ "$_kind" = "nura" ]; then
+        install_guest_helpers "$_dest" "$NURA_USER"
+      else
+        install_guest_helpers "$_dest" "$PRISM_USER"
+      fi
+      ok "Recovered ${_kind} at ${_dest}"
+    else
+      warn "Could not move stray ${_kind} rootfs."
+    fi
+  fi
+  if [ -d "$_stray" ]; then
+    info "Removing stray directory ${_stray} left by 0.1.1..."
+    safe_rm_rootfs "$_stray" || warn "Could not remove ${_stray}"
+  fi
+}
+
 install_distro() {
+  local _d _label _url _file _sha _dest
   _d="$1"
   case "$_d" in
     nura)
@@ -486,6 +562,7 @@ install_distro() {
 
 
 extract_rootfs() {
+  local _arc _to
   # Preserve numeric ownership, permissions and setuid bits.
   # toybox tar (Android /system/bin/tar) keeps owner and mode when run as root,
   # but prefer GNU tar from Termux or busybox when present.
@@ -505,6 +582,7 @@ extract_rootfs() {
 }
 
 verify_extraction() {
+  local _d _to _own
   _d="$1"; _to="$2"
   if [ ! -x "${_to}/usr/bin/phoc" ]; then
     err "${_d} rootfs is incomplete after extraction (phoc missing)."
@@ -531,6 +609,7 @@ verify_extraction() {
 }
 
 mounts_under() {
+  local _root
   # Print mount points equal to or below $1 (mount points escape spaces as \\040)
   _root="${1%/}"
   awk -v p="$_root" '
@@ -543,6 +622,7 @@ mounts_under() {
 }
 
 unmount_guest() {
+  local _rootfs _tries _left
   # Unmount every mount at or below the rootfs, deepest first, and verify.
   # Returns 1 if anything is still mounted, so callers must not rm -rf.
   _rootfs="$1"
@@ -568,6 +648,7 @@ unmount_guest() {
 }
 
 safe_rm_rootfs() {
+  local _rootfs
   _rootfs="$1"
   [ -e "$_rootfs" ] || return 0
   case "$_rootfs" in
@@ -587,6 +668,7 @@ safe_rm_rootfs() {
 }
 
 sync_log_to_sdcard() {
+  local _log_path _seen _d _parent _real _z
   _log_path="$1"
   [ -f "$_log_path" ] || return 0
   _seen=""
@@ -623,6 +705,7 @@ append_zygone_log() {
 }
 
 write_switch_diagnostics() {
+  local _distro _runtime _display
   _distro="$1"
   _runtime="$2"
   _display="$3"
@@ -673,6 +756,7 @@ write_switch_diagnostics() {
 }
 
 escape_app_cgroup() {
+  local _pid _cg
   # Move this process out of the Termux app cgroup so Android killing or
   # freezing Termux does not kill the switch.
   _pid="$$"
@@ -695,6 +779,7 @@ android_ui_running() {
 }
 
 watch_android_return() {
+  local _rootfs _seen_down
   # If Zygone ends the takeover (Volume Down held 5 s, Zygone menu, or the
   # desktop disconnects), Android's UI comes back while the guest may still
   # run. Detect that and stop the guest so cleanup and unmounts happen.
@@ -756,6 +841,7 @@ restore_oneui() {
 }
 
 daemon_switch() {
+  local _distro _log_file _rootfs _guser _runtime _display _guid _watch_pid _ghome _rc
   _distro="$1"
   _log_file="$2"
   _rootfs="${ROOTFS_DIR}/${_distro}"
@@ -900,6 +986,7 @@ EOF
   sync_log_to_sdcard "$_log_file"
 }
 cmd_switch() {
+  local _distro _display _oldpid _ts _log_file _log_out
   _distro="${1:-}"
   case "$_distro" in
     nura|prismos) ;;
@@ -968,6 +1055,7 @@ cmd_switch() {
 }
 
 cmd_back() {
+  local _dpid _w
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[DRY-RUN] Would stop guest Phosh, unmount guest rootfs, stop Zygone takeover, and restore One UI."
     return 0
@@ -988,6 +1076,7 @@ cmd_back() {
 }
 
 cmd_status() {
+  local _arch _kern _rt _disp _nura_st _prism_st _active _devs _dev
   _arch="$(uname -m 2>/dev/null || echo unknown)"
   _kern="$(uname -r 2>/dev/null || echo unknown)"
   _rt="$(detect_runtime)"
@@ -1019,6 +1108,7 @@ cmd_status() {
 }
 
 get_logs_bytes() {
+  local _total _dir _f _sz
   _total=0
   for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
     if [ -d "$_dir" ]; then
@@ -1034,6 +1124,7 @@ get_logs_bytes() {
 }
 
 get_logs_count() {
+  local _cnt _dir _f
   _cnt=0
   for _dir in "$DATA_LOG_DIR" $PUBLIC_LOG_DIRS; do
     if [ -d "$_dir" ]; then
@@ -1046,6 +1137,7 @@ get_logs_count() {
 }
 
 format_bytes() {
+  local _b
   _b="$1"
   if [ "$_b" -ge 1048576 ]; then
     awk "BEGIN {printf \"%.2f MB\", $_b/1048576}"
@@ -1057,6 +1149,7 @@ format_bytes() {
 }
 
 cmd_clear_logs() {
+  local _cnt _bytes _human _dir _f
   _cnt="$(get_logs_count)"
   _bytes="$(get_logs_bytes)"
   _human="$(format_bytes "$_bytes")"
@@ -1098,6 +1191,7 @@ cmd_clear_logs() {
 }
 
 cmd_logs() {
+  local _sub _latest _dir _f _found _sz
   _sub="${1:-list}"
   case "$_sub" in
     clear)
@@ -1142,6 +1236,7 @@ cmd_logs() {
 }
 
 cmd_remove() {
+  local _target
   _target="${1:-}"
   case "$_target" in
     nura|prismos)
@@ -1175,6 +1270,7 @@ cmd_remove() {
 }
 
 draw_cui() {
+  local _arch _kern _rt _disp _model _nura_badge _prism_badge _log_cnt _log_sz _choice
   while true; do
     _arch="$(uname -m 2>/dev/null || echo unknown)"
     _kern="$(uname -r 2>/dev/null || echo unknown)"
