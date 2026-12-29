@@ -1,111 +1,215 @@
-# One UI Linux Switcher 0.2.3 experimental (Nura 26.12 & PrismOS 0.4.2 ARM64)
+# One UI Linux Switcher 0.2.3 experimental
 
-Dedicated root switcher with a full-screen ANSI CUI for rooted ARM64 Samsung / Android devices (e.g., Galaxy A22 4G with DFRoot, from Termux). Shuts down One UI through Zygone when switching into real upstream **Nura v26.12** (Phosh) or **PrismOS 0.4.2** (Phosh), and restores One UI without flashing or modifying system partitions.
+**This tool is experimental.** It is a root shell script for ARM64 Android phones. It can stop the One UI session, show a Linux Phosh desktop, and bring One UI back. A failed switch, a stuck guest, or a reboot can interrupt the phone until One UI returns.
 
-## Quick Install & Launch (Termux)
+**Landscape mode in Phosh will never be fixed.** That is a deliberate, permanent decision. Phosh landscape mode keeps the vertical controls.
 
-Termux's `curl` downloads the script and pipes it into the root shell. Do not put `curl` inside `su -c`: the root shell PATH does not include Termux's curl.
+The switcher lives in `tools/oneui-switcher/oneui-switcher.sh`. Current version: **0.2.3 experimental**. It was merged to the default branch `main` in [PR #1](https://github.com/rawanaljarazi-create/PrismOS/pull/1).
+
+## What it is
+
+On a rooted ARM64 Samsung / Android phone, the switcher lets you leave One UI and run a real upstream Phosh desktop from either:
+
+- **Nura 26.12** (Alpine / systemd userspace, Phosh)
+- **PrismOS 0.4.2** (Debian 13 ARM64, Phosh, `prism-ctl`, `prism-adblockd`)
+
+It does **not** flash the phone, unlock the bootloader, or modify One UI system partitions. Guest files stay on `/data`. Display takeover is **Zygone v1.6.0** only. If Zygone is missing, `zygone check` fails, or `zygone takeover` is refused, the switch is aborted and One UI is left running. There is no raw `stop` / DRM fallback.
+
+The Linux guest runs in a **root chroot**. When the kernel allows it, that chroot is inside a private mount namespace (`unshare -m`). systemd-nspawn is not used. Droidspaces is not downloaded or used.
+
+## Tested device
+
+- **Samsung Galaxy A35** (`SM-A356E`, codename `a35x`)
+- Android 17
+- Kernel 5.15
+- KernelSU root
+
+Other rooted ARM64 devices may work. They are not the tested target.
+
+## Requirements
+
+- ARM64 / `aarch64` CPU. The script exits on any other architecture.
+- Root through a KernelSU- or Magisk-style `su` that accepts `su -c`.
+- Termux (recommended). Termux supplies `curl`. The root shell `PATH` does not include Termux, so **`curl` must stay outside `su -c`**.
+- `curl` to download Zygone and the OS rootfs tarballs.
+- `unzip` (or busybox `unzip`) to extract Zygone.
+- Network access while installing components.
+- Free space on `/data` for the chosen rootfs. The menu lists Nura as 816 MB and PrismOS as 279 MB before extraction overhead.
+
+The script also needs Android toybox tools (`mount`, `chroot`, `start`, `stop`) which are already on the phone.
+
+## Install
+
+Default branch: **`main`**. The script is at `tools/oneui-switcher/oneui-switcher.sh` on that branch.
+
+From Termux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh | su -c sh
+curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 ```
 
-The first run installs the script to `/data/local/oneui-switcher/bin/oneui-switcher`. Running the install command again from the pipe updates that installed copy. Reopen the menu later with:
+Do not put `curl` inside `su -c`.
+
+The first run copies the script to `/data/local/oneui-switcher/bin/oneui-switcher`, creates `/data/local/bin/oneui-switcher`, and, if Termux is present, installs these Termux wrappers:
+
+- `switcher` — open the full-screen menu
+- `oneui-switcher` — same as `switcher`
+- `nura` — `switch nura`
+- `prism` — `switch prismos`
+
+With no arguments, the script opens the full-screen CUI menu. Installing the script does **not** download Nura, PrismOS, or Zygone by itself. Use the menu or `install` for that.
+
+Reopen the menu later with:
 
 ```sh
 su -c /data/local/oneui-switcher/bin/oneui-switcher
 ```
 
+or, from Termux after the wrappers exist:
+
+```sh
+switcher
+```
+
+## What install changes
+
+`oneui-switcher install [nura|prismos|runtime|all]` downloads and SHA-256-verifies components. With no target, `install` means `all`.
+
+| Target | What is installed | Where |
+| --- | --- | --- |
+| `runtime` | Zygone v1.6.0 from [ravindu644/zygone](https://github.com/ravindu644/zygone) | `/data/local/zygone/` |
+| `nura` | Nura 26.12 ARM64 Phosh rootfs | `/data/local/oneui-switcher/rootfs/nura` |
+| `prismos` | PrismOS 0.4.2 ARM64 Phosh rootfs | `/data/local/oneui-switcher/rootfs/prismos` |
+| `all` | Zygone, then Nura, then PrismOS | those paths |
+
+Rootfs tarballs are pinned to GitHub release `oneui-switcher-0.1.0`. Cached downloads live under `/data/local/oneui-switcher/cache`. Switch logs live under `/data/local/oneui-switcher/logs` and are copied to `/data/media/0/Download/oneui-switcher-logs` (also `/sdcard/Download/oneui-switcher-logs` and `/storage/emulated/0/Download/oneui-switcher-logs` when those directories exist).
+
+Installing a distro also:
+
+- Extracts the rootfs while preserving numeric ownership.
+- Remaps the guest user off Android UIDs when needed. Nura's `user` is UID 10000 and is remapped to 61000 (or the next free UID) when 10000 is already an Android app UID. PrismOS's `prism` starts as UID 1000 (`AID_SYSTEM`) and is remapped the same way. The remap runs before Zygone takeover.
+- Adds the guest user to Android groups `aid_inet` (3003) and `aid_net_raw` (3004).
+- Installs guest helpers `back-to-oneui` and `oneui-back`.
+- Writes guest polkit rule `/etc/polkit-1/rules.d/49-oneui-switcher.rules` and D-Bus allow `/etc/dbus-1/system.d/49-oneui-switcher-bluez.conf` so the desktop user can control NetworkManager, ModemManager, UPower, Bluetooth, GeoClue, and iio-sensor-proxy without a logind session.
+
+On a later switch, if PrismOS is missing NetworkManager, `wpa_supplicant`, `bluetoothd`, ModemManager, GeoClue, or iio-sensor-proxy, the script tries a bounded `apt-get` install (10 minutes) while Android networking is still up.
+
+One UI partitions are not modified.
+
+## Switch from One UI to Linux (Phosh)
+
+Install the distro first. Then:
+
+```sh
+su -c '/data/local/oneui-switcher/bin/oneui-switcher switch nura'
+su -c '/data/local/oneui-switcher/bin/oneui-switcher switch prismos'
+```
+
+From Termux: `nura` or `prism`.
+
+What a switch does:
+
+1. Confirms the distro is installed and Zygone is ready. If Zygone is missing it tries to install it. If Zygone is still not ready, it refuses to switch.
+2. Detaches a background switch process, writes a diagnostic log, and warns that One UI will shut down in about 2 seconds. The Termux session closing is expected.
+3. Remaps the guest user if needed, sets up guest `/proc`, `/sys`, and `/dev`, and checks that essential device nodes work. If `/dev` is unusable, it exits without stopping One UI.
+4. Starts the Zygone daemon and runs `zygone takeover` (without `-n`). Takeover stops the One UI UI. The next desktop that connects gets the phone.
+5. Unblocks Wi-Fi rfkill, brings the Wi-Fi interface (usually `wlan0`) back up, and starts guest daemons: system D-Bus, `systemd-udevd`, polkit, UPower, `wpa_supplicant`, NetworkManager, ModemManager, `bluetoothd`, GeoClue, and iio-sensor-proxy, when those binaries exist in the guest.
+6. Starts nested `phoc` and Phosh as the guest user. `phoc` uses scale 3 for the nested Wayland output.
+
+The guest is a chroot, not a full systemd boot. Services that need systemd or logind are not started.
+
+During takeover, Android's UI and netd stop, and Zygone sets Wi-Fi down. The guest then runs its own Wi-Fi stack so Phosh can use Wi-Fi. Mobile data stays unavailable until One UI returns.
+
+## Switch back to One UI
+
+Any of these returns the phone to One UI:
+
+1. **Hold Volume Down for 5 seconds** (Zygone shortcut).
+2. In the guest terminal, run **`back-to-oneui`** (or `oneui-back`), or log out of Phosh.
+3. **Reboot the phone.** A reboot always comes back to One UI. The switcher does not replace the boot path.
+4. From a root shell while the guest is running: `oneui-switcher back`.
+
+Return stops Phosh/`phoc`, stops guest daemons, restores `net.ipv4.ip_forward`, unmounts the guest, stops Zygone, starts the Android UI if it is not already running, and asks Android to enable Wi-Fi again.
+
+## Guest login
+
+- **Nura 26.12:** user `user`, default password `147147` (from the packaged image; the switcher does not set this password).
+- **PrismOS 0.4.2:** user `prism`, password `prism`.
+
+## Update
+
+There is no separate `update` command.
+
+To refresh the installed script, run the same install one-liner again from Termux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
+```
+
+Running the script from a real file also copies that file over `/data/local/oneui-switcher/bin/oneui-switcher` when the contents differ.
+
+To refresh a guest image, run `install nura` or `install prismos` again. That replaces the previous rootfs for that distro.
+
+**0.2.3 note:** the merged script's built-in `SELF_URL` still names the old feature branch `cursor/oneui-switcher-wifi-udev-a05d`. When the script is started from a pipe (`$0` is `sh`), it re-downloads from that `SELF_URL` before writing the installed copy. That branch currently serves the same 0.2.3 script as `main`. Prefer the `main` one-liner above. This documentation change does not alter the script.
+
+## Uninstall
+
+Remove one guest and keep the switcher:
+
+```sh
+su -c '/data/local/oneui-switcher/bin/oneui-switcher remove nura'
+su -c '/data/local/oneui-switcher/bin/oneui-switcher remove prismos'
+```
+
+Remove both guests, Zygone, and the switcher files:
+
+```sh
+su -c '/data/local/oneui-switcher/bin/oneui-switcher remove all'
+```
+
+`remove all` deletes:
+
+- `/data/local/oneui-switcher`
+- `/data/local/zygone`
+- `/data/local/bin/oneui-switcher`
+- Termux wrapper `/data/data/com.termux/files/usr/bin/oneui-switcher`
+
+It does **not** delete the Termux wrappers `nura`, `prism`, or `switcher`, and it does **not** delete copies of switch logs under Download. Remove those by hand if you want them gone. If a guest filesystem is still mounted, uninstall stops rather than deleting through the mount.
+
+`clear-logs` deletes switcher `switch-*.log` files only, after confirmation (`-y` skips the prompt).
+
 ## Commands
 
-- `oneui-switcher` — Full-screen CUI menu
-- `oneui-switcher install [nura|prismos|runtime|all]` — Download & verify (SHA-256) Zygone and the OS rootfs
-- `oneui-switcher switch <nura|prismos>` — Detach, shut down One UI with Zygone, and boot the real Phosh GUI
-- `oneui-switcher back` — Stop guest and restore One UI
-- `oneui-switcher status` — Show kernel, runtime, display path, and installed distros
-- `oneui-switcher logs [list|latest|clear]` — View diagnostic switch logs (also copied to `/data/media/0/Download/oneui-switcher-logs/`)
-- `oneui-switcher clear-logs` — Delete switcher logs only (asks confirmation, reports space freed)
-- `oneui-switcher remove <nura|prismos|all>` — Remove a distro or uninstall completely
+```
+oneui-switcher                       Full-screen CUI menu
+oneui-switcher install [nura|prismos|runtime|all]
+oneui-switcher switch <nura|prismos> Shut down One UI and launch Phosh
+oneui-switcher back                  Stop the guest and restore One UI
+oneui-switcher status                Kernel, runtime, display path, installed distros
+oneui-switcher logs [list|latest|clear]
+oneui-switcher clear-logs [-y]       Delete switcher logs
+oneui-switcher remove <nura|prismos|all>
+oneui-switcher help
+```
 
-## Runtime
+Flags: `--dry-run` simulates actions; `-y` / `--yes` skips the `clear-logs` prompt.
 
-The guest runs in a **root chroot**, inside a private mount namespace when `unshare -m` works. systemd-nspawn is not used (it is not available on Android), and Droidspaces is not downloaded or used.
-
-The display is **Zygone v1.6.0** only. `zygone takeover` runs without `-n`, which does not require Droidspaces or systemd inside the guest: the next desktop that connects gets the phone. If Zygone is missing, its check fails, or takeover is refused, the switch is aborted and One UI is left alone. There is no raw `stop` / DRM fallback.
-
-## Returning to One UI
-
-1. **Hold Volume Down for 5 seconds** (Zygone built-in shortcut)
-2. **Run `back-to-oneui`** inside the guest terminal (or log out of Phosh)
-3. **Reboot the phone** — always boots directly back into One UI
+Menu items match those commands: install Nura, install PrismOS, switch to Nura, switch to PrismOS, return to One UI, status, logs, clear logs, remove / uninstall.
 
 ## Logs
 
-Switch logs are stored in `/data/local/oneui-switcher/logs` and copied to `/data/media/0/Download/oneui-switcher-logs` (and `/sdcard/Download/oneui-switcher-logs` when that path exists). The saved diagnostics include `/data/local/zygone/log`.
-
-## Guest Credentials
-
-- **Nura 26.12**: user `user`, default password `147147`. The image uses UID 10000, which collides with Android app UIDs, so the switcher remaps that user to UID 61000 (or the next free UID) when 10000 is an app UID.
-- **PrismOS 0.4.2**: user `prism` (UID 1000), password `prism`.
-
-Both guest users are added to Android groups `aid_inet` (3003) and `aid_net_raw` (3004) so they can open network sockets.
+Switch logs: `/data/local/oneui-switcher/logs`. Copies: `/data/media/0/Download/oneui-switcher-logs`. Saved diagnostics include `/data/local/zygone/log` and the guest daemon log `/tmp/oneui-daemons.log`.
 
 ## Limitations
 
-- Not yet tested on the Galaxy A22 itself.
-- The guest is a chroot, not a full systemd boot, so services that need systemd or logind are not started.
-- During a Zygone takeover Android's UI and netd stop, and Zygone sets the Wi-Fi interface down. The guest starts its own `wpa_supplicant` and NetworkManager so Phosh can use Wi-Fi. Mobile data stays unavailable until One UI returns.
-- The switch process tries to leave the Termux app cgroup, but Android process killers differ by root solution.
-- Landscape mode will never be fixed. Phosh landscape mode keeps the vertical controls.
+- **Experimental.** Expect rough edges on untested devices and kernels.
+- **Landscape mode in Phosh will never be fixed.** This is permanent.
+- Guest is a chroot, not a full systemd boot.
+- Mobile data is unavailable while the guest is active.
+- Mobile data, Bluetooth, GPS, gyroscope, and the built-in camera depend on Android-only drivers on the stock kernel. Standard Linux daemons cannot drive them without Android HAL bridges or a custom kernel. Optional `/dev/rfkill`, `/dev/uhid`, `/dev/iio:device*`, `/dev/video*`, `/dev/media0`, and `/dev/dri/*` nodes are exposed only if the host kernel already provides them.
+- The switch process tries to leave the Termux app cgroup. Android process killers differ by root solution.
+- Hardware notes from the 0.2.0 work on this Galaxy A35 / Exynos 1380 class of device still apply: Samsung Shannon cellular, Android HAL Bluetooth when there is no `hci0`, Sensor Hub gyro when there is no `iio:device*`, and Exynos cameras without V4L2 are not driven by the guest daemons.
 
-## 0.2.3 experimental fixes
+## Credits
 
-- Starting a switch no longer prints `can't open /proc/<pid>/cmdline` for kernel threads and processes that exit during cleanup. mksh reports that failed open before a later `2>/dev/null` takes effect. Cleanup now reads `/proc/<pid>/cmdline` quietly, skips empty kernel-thread cmdlines, and still stops guest daemons and leftover `udev-worker` processes.
-- This branch has no GitHub release yet. The install command and script self-update read `oneui-switcher.sh` from the raw branch URL.
-
-## 0.2.2 experimental fixes
-
-- Wi-Fi adapters were missing in the guest because the desktop runs in a chroot. systemd `udevadm trigger` and `udevadm settle` refuse to run in a chroot, so existing interfaces such as `wlan0` never entered the udev database and NetworkManager did not realize them. The guest now sets `SYSTEMD_IGNORE_CHROOT=1`, waits for `udevd`, coldplugs net/rfkill/power/bluetooth/iio devices, and falls back to writing sysfs `uevent` files.
-- After takeover the switcher unblocks Wi-Fi rfkill, brings the `wifi.interface` (usually `wlan0`) back up, and recreates a missing managed interface from its phy when `iw` is available.
-- Returning to One UI stops the guest network daemons, hands the Wi-Fi interface back, and asks Android to enable Wi-Fi again (`wpa_supplicant`, `svc wifi enable`).
-- Guest `systemd-udevd` is started with `--children-max=8`, `--event-timeout=30`, and `--resolve-names=never`. Stopping guest daemons also kills leftover `udev-worker` processes.
-- PrismOS no longer hangs at "remapping user". The 0.4.2 rootfs is owned by uid/gid 1000, and the old remap ran one `chown` per file after One UI was already stopped. It also rewrote the account GID and left the UID at 1000, so the next switch walked the tree again. Remap now batches `find -exec`, skips `proc`/`sys`/`dev`/`run`, stops after 180 seconds, updates both UID and GID, and finishes leftover files if a previous attempt was interrupted, including a 0.2.1 run that changed only the GID. The remap runs before Zygone takeover.
-
-## 0.2.1 experimental fixes
-
-- Polkit rule `/etc/polkit-1/rules.d/49-oneui-switcher.rules` lets the guest user (Nura `user`, PrismOS `prism`) control NetworkManager, ModemManager, UPower, Bluetooth, GeoClue and iio-sensor-proxy even though the guest has no logind session. The user is added to the `bluetooth`, `netdev` and `plugdev` groups where those groups exist, and an explicit D-Bus allow for `org.bluez` is installed.
-- The switch diagnostic log now includes the guest daemon log `/tmp/oneui-daemons.log`, which ends with a hardware summary (`nmcli device`, `rfkill list`, `upower -d`, Bluetooth, IIO sensor and camera sysfs listings).
-- `systemd-udevd` is started in the foreground, so the recorded pid is the real daemon, and stopping guest daemons also checks udev pid files.
-- The PrismOS `apt-get` install is limited to 10 minutes.
-- `net.ipv4.ip_forward` is restored to its previous value when returning to One UI.
-
-## Known limits
-
-Mobile data, Bluetooth, GPS, gyroscope, and the built-in camera depend on Android-only drivers on the stock kernel, so standard Linux daemons cannot drive them without Android HAL bridges or a custom kernel.
-
-## 0.2.0 fixes
-
-- **Phosh home bar / app launch fix**: `phoc` now runs with `-S` and a session wrapper that calls `dbus-update-activation-environment WAYLAND_DISPLAY ...` after `phoc` opens its nested Wayland socket. Previously `dbus-daemon` inherited `WAYLAND_DISPLAY=/run/zygone/wayland-0`, so DBus-activated apps connected directly to Zygone and covered Phosh (hiding the home bar until Ctrl+Q).
-- **Short Termux commands**: Installer creates `nura` (`switch nura`), `prism` (`switch prismos`), and `switcher` (full TUI menu with real PTY) in `/data/data/com.termux/files/usr/bin/` as `su -c` wrappers without modifying `~/.bashrc` (coexists with any existing `nura` alias).
-- **Stale switch PID fix**: Verifies `/proc/<pid>/cmdline` for `oneui-switcher`, loops TERM+KILL in the return watcher, bounds `zygone stop` timeouts, stops guest daemons before unmounting, and automatically cleans up a lingering switch when Android UI is already back.
-- **Guest daemons**: Fixes `dbus-daemon-launch-helper` permissions and starts `udevd`, `polkitd`, `upowerd` (battery from `/sys/class/power_supply`), `wpa_supplicant` + `NetworkManager` (Wi-Fi + Hotspot AP/shared mode + IPv4 forwarding), `ModemManager`, `bluetoothd`, `geoclue`, and `iio-sensor-proxy` directly inside the guest. On PrismOS, missing daemon packages are installed via `apt-get` before takeover while Android networking is still up.
-- **Notifications**: With DBus activation environment fixed, Phosh owns `org.freedesktop.Notifications` on the session bus.
-- **Hardware limits on stock Android 17 / Exynos 1380 (Galaxy A35)**: Optional `/dev/rfkill`, `/dev/uhid`, `/dev/iio:device*`, `/dev/video*`, `/dev/media0`, and `/dev/dri/*` nodes are exposed if present on host. Built-in Samsung Shannon cellular modem, Android HAL Bluetooth (if no `hci0`), Android Sensor Hub gyro (if no `iio:device*`), and Exynos IS cameras (no standard V4L2/v4l2loopback on stock kernel) cannot be driven directly by standard Linux daemons without Android HAL bridges or a custom kernel.
-
-## 0.1.4 fixes
-
-- Guest device nodes are created with `mknod`, using the host major/minor and permissions, instead of a placeholder file plus a bind mount. A failed bind no longer leaves an empty regular file, which made the guest user get Permission denied on `/dev/null`.
-- Bind mounts try `mount -o bind` and then `mount --bind`.
-- `/dev` is set up and checked before Zygone takeover. If the essential nodes are not character devices the guest user can use, the switcher binds Android's `/dev` and adds `/dev/shm`. If that is still unusable, it exits without stopping One UI.
-- Private mount propagation logs the mount error and tries toybox and busybox syntaxes.
-- Restore ignores SIGTERM, stops phoc and phosh by executable instead of `pkill -f`, and records completion only after One UI restore finishes. Background watchers clear the EXIT trap.
-
-## 0.1.3 fixes
-
-- The guest gets its own tmpfs `/dev`, with `/dev/shm`, `/dev/pts`, and the standard device nodes. Binding Android's `/dev` had hidden `/dev/shm`, and phoc then failed to allocate the keymap.
-- The mount namespace is made private with commands Android toybox accepts, and diagnostics are written once.
-- System dbus errors are logged, and stale pid files are removed.
-- gvfs FUSE is disabled with `GIO_USE_VFS=local` and `GVFS_DISABLE_FUSE=1`.
-- One UI restore uses global trap state, so mksh does not skip it after the switch function returns. The log is copied out every 5 seconds while the guest runs.
-- phoc starts with scale 3 for the nested Wayland output on a 1080x2340 screen.
-- If a remapped guest user's home is owned by a different high uid, ownership is corrected.
+See [CREDITS.md](CREDITS.md). The switcher script is MIT-licensed. Zygone is GPLv3 and is downloaded at install time.
