@@ -1,10 +1,10 @@
-# One UI Linux Switcher 0.2.3 experimental
+# One UI Linux Switcher 0.2.4 experimental
 
 **This tool is experimental.** It is a root shell script for ARM64 Android phones. It can stop the One UI session, show a Linux Phosh desktop, and bring One UI back. A failed switch, a stuck guest, or a reboot can interrupt the phone until One UI returns.
 
 **Landscape mode in Phosh will never be fixed.** That is a deliberate, permanent decision. Phosh landscape mode keeps the vertical controls.
 
-The switcher lives in `tools/oneui-switcher/oneui-switcher.sh`. Current version: **0.2.3 experimental**. It was merged to the default branch `main` in [PR #1](https://github.com/rawanaljarazi-create/PrismOS/pull/1).
+The switcher lives in `tools/oneui-switcher/oneui-switcher.sh`. Current version: **0.2.4 experimental**. The 0.2.3 script was merged to the default branch `main` in [PR #1](https://github.com/rawanaljarazi-create/PrismOS/pull/1). Version 0.2.4 points pipe install and self-update at `main`.
 
 ## What it is
 
@@ -150,7 +150,7 @@ Running the script from a real file also copies that file over `/data/local/oneu
 
 To refresh a guest image, run `install nura` or `install prismos` again. That replaces the previous rootfs for that distro.
 
-**0.2.3 note:** the merged script's built-in `SELF_URL` still names the old feature branch `cursor/oneui-switcher-wifi-udev-a05d`. When the script is started from a pipe (`$0` is `sh`), it re-downloads from that `SELF_URL` before writing the installed copy. That branch currently serves the same 0.2.3 script as `main`. Prefer the `main` one-liner above. This documentation change does not alter the script.
+When the script is started from a pipe (`$0` is `sh`), it re-downloads from its built-in `SELF_URL` before writing the installed copy. In 0.2.4 that URL is `https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh`.
 
 ## Uninstall
 

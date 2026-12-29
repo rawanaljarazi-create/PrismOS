@@ -4,7 +4,7 @@
 # shutting down One UI on switch and restoring One UI reliably on return.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
-#   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -19,13 +19,12 @@ set -u
 PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.2.3"
+VERSION="0.2.4"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
-# No GitHub release for this branch yet. Self-update and the curl installer
-# read the script from the branch itself.
-SELF_URL="https://raw.githubusercontent.com/${REPO_SLUG}/cursor/oneui-switcher-wifi-udev-a05d/tools/oneui-switcher/oneui-switcher.sh"
+# Self-update and the curl installer read the script from the default branch.
+SELF_URL="https://raw.githubusercontent.com/${REPO_SLUG}/main/tools/oneui-switcher/oneui-switcher.sh"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
