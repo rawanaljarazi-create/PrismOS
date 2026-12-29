@@ -87,7 +87,7 @@ Rootfs tarballs are pinned to GitHub release `oneui-switcher-0.1.0`. Cached down
 Installing a distro also:
 
 - Extracts the rootfs while preserving numeric ownership.
-- Remaps the guest user off Android UIDs when needed. Nura's `user` is UID 10000 and is remapped to 61000 (or the next free UID) when 10000 is already an Android app UID. PrismOS's `prism` starts as UID 1000 (`AID_SYSTEM`) and is remapped the same way. The remap runs before Zygone takeover.
+- Remaps the guest user off Android UIDs when needed. Nura's `user` is UID 10000 and is remapped to 61000 (or the next free UID) when 10000 is already an Android app UID. PrismOS's `prism` starts as UID 1000 (`AID_SYSTEM`) and is remapped to a free UID in that same 61000 range. The remap runs before Zygone takeover.
 - Adds the guest user to Android groups `aid_inet` (3003) and `aid_net_raw` (3004).
 - Installs guest helpers `back-to-oneui` and `oneui-back`.
 - Writes guest polkit rule `/etc/polkit-1/rules.d/49-oneui-switcher.rules` and D-Bus allow `/etc/dbus-1/system.d/49-oneui-switcher-bluez.conf` so the desktop user can control NetworkManager, ModemManager, UPower, Bluetooth, GeoClue, and iio-sensor-proxy without a logind session.
@@ -112,7 +112,7 @@ What a switch does:
 1. Confirms the distro is installed and Zygone is ready. If Zygone is missing it tries to install it. If Zygone is still not ready, it refuses to switch.
 2. Detaches a background switch process, writes a diagnostic log, and warns that One UI will shut down in about 2 seconds. The Termux session closing is expected.
 3. Remaps the guest user if needed, sets up guest `/proc`, `/sys`, and `/dev`, and checks that essential device nodes work. If `/dev` is unusable, it exits without stopping One UI.
-4. Starts the Zygone daemon and runs `zygone takeover` (without `-n`). Takeover stops the One UI UI. The next desktop that connects gets the phone.
+4. Starts the Zygone daemon and runs `zygone takeover` (without `-n`). Takeover stops One UI. The next desktop that connects gets the phone.
 5. Unblocks Wi-Fi rfkill, brings the Wi-Fi interface (usually `wlan0`) back up, and starts guest daemons: system D-Bus, `systemd-udevd`, polkit, UPower, `wpa_supplicant`, NetworkManager, ModemManager, `bluetoothd`, GeoClue, and iio-sensor-proxy, when those binaries exist in the guest.
 6. Starts nested `phoc` and Phosh as the guest user. `phoc` uses scale 3 for the nested Wayland output.
 
