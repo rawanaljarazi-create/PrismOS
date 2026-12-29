@@ -13,7 +13,7 @@ The One UI Linux Switcher (`oneui-switcher.sh`) is MIT-licensed and packages or 
 
 3. **Zygone v1.6.0** — https://github.com/ravindu644/zygone (GPLv3)
    - Downloaded directly at install time from upstream GitHub Releases with SHA-256 verification.
-   - Provides native Android SurfaceFlinger -> Wayland socket and safe One UI takeover/restore.
+   - Provides native Android SurfaceFlinger -> Wayland socket and safe Android UI takeover/restore.
 
 4. **Droidspaces** — https://github.com/ravindu644/Droidspaces-OSS (GPLv3)
    - Not downloaded or used by this switcher. The guest runs in a root chroot.

@@ -1,10 +1,13 @@
 #!/bin/sh
-# One UI Linux Switcher (Nura 26.12 & PrismOS 0.4.2 ARM64)
-# Runs real upstream Phosh GUI on rooted ARM64 Samsung/Android devices,
-# shutting down One UI on switch and restoring One UI reliably on return.
+# One UI Linux Switcher (Nura 26.12 & PrismOS 0.4.2) — 0.3.0 experimental
+# Runs real upstream Phosh GUI on rooted Android phones, shutting down the
+# Android UI on switch and restoring it reliably on return. Never flashes.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
 #   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
+# Backup install URLs if raw.githubusercontent.com does not resolve:
+#   curl -fsSL https://cdn.jsdelivr.net/gh/rawanaljarazi-create/PrismOS@main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
+#   curl -fsSL https://github.com/rawanaljarazi-create/PrismOS/raw/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
 #
 # License: MIT (see tools/oneui-switcher/CREDITS.md for upstream Nura, PrismOS,
 # Zygone GPLv3, and Droidspaces GPLv3 credits).
@@ -16,15 +19,20 @@ set -u
 # Root shells on Android (su -c) do not have Termux's PATH, so curl/unzip from
 # Termux are invisible. Put Android's own directories FIRST so start/stop/mount/
 # umount/chroot stay Android's toybox tools, then append Termux for curl/unzip/tar.
-PATH="/system/bin:/system/xbin:/vendor/bin:/product/bin:${PATH:-}:/data/data/com.termux/files/usr/bin"
+PATH="/system/bin:/system/xbin:/system_ext/bin:/vendor/bin:/odm/bin:/product/bin:${PATH:-}:/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.2.4"
+VERSION="0.3.0"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
+REPO_BRANCH="main"
+SCRIPT_REL="tools/oneui-switcher/oneui-switcher.sh"
 RELEASE_TAG="oneui-switcher-0.1.0"
 RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
 # Self-update and the curl installer read the script from the default branch.
-SELF_URL="https://raw.githubusercontent.com/${REPO_SLUG}/main/tools/oneui-switcher/oneui-switcher.sh"
+SELF_URL="https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}/${SCRIPT_REL}"
+SELF_URL_JSDELIVR="https://cdn.jsdelivr.net/gh/${REPO_SLUG}@${REPO_BRANCH}/${SCRIPT_REL}"
+SELF_URL_RELEASE="https://github.com/${REPO_SLUG}/releases/download/oneui-switcher-${VERSION}/${SCRIPT_REL##*/}"
+SELF_URL_GITHUB_RAW="https://github.com/${REPO_SLUG}/raw/${REPO_BRANCH}/${SCRIPT_REL}"
 
 # Pinned rootfs & runtime artifacts with SHA-256 verification
 NURA_TARBALL="nura-26.12-arm64-phosh-rootfs.tar.gz"
@@ -44,7 +52,7 @@ ZYGONE_URL="https://github.com/ravindu644/zygone/releases/download/v1.6.0/${ZYGO
 ZYGONE_SHA256="2e378bd1aa5526ca259f58de1f51f471aab52b538f4a96df9500cba9e7b5c32d"
 
 
-# Directories (strictly on /data and /sdcard/Download — never touches One UI partitions)
+# Directories (strictly on /data and shared storage — never touches Android system partitions)
 BASE_DIR="/data/local/oneui-switcher"
 BIN_DIR="${BASE_DIR}/bin"
 SELF_BIN="${BIN_DIR}/oneui-switcher"
@@ -52,7 +60,8 @@ ROOTFS_DIR="${BASE_DIR}/rootfs"
 CACHE_DIR="${BASE_DIR}/cache"
 STATE_DIR="${BASE_DIR}/state"
 DATA_LOG_DIR="${BASE_DIR}/logs"
-# /sdcard is often missing inside a root shell; /data/media/0 is the real path.
+# /sdcard is often missing inside a root shell; media paths are detected at runtime.
+MEDIA_ROOT="/data/media/0"
 MEDIA_LOG_DIR="/data/media/0/Download/oneui-switcher-logs"
 SDCARD_LOG_DIR="/sdcard/Download/oneui-switcher-logs"
 PUBLIC_LOG_DIRS="${MEDIA_LOG_DIR} ${SDCARD_LOG_DIR} /storage/emulated/0/Download/oneui-switcher-logs"
@@ -69,6 +78,25 @@ NURA_SAFE_UID=61000
 DRY_RUN=0
 ASSUME_YES=0
 TTY_IN="/dev/tty"
+
+# Runtime detection results (filled by detect_host).
+HOST_UNAME=""
+HOST_ARCH_FAMILY=""
+HOST_ANDROID_REL=""
+HOST_ANDROID_SDK=""
+HOST_MANUFACTURER=""
+HOST_BRAND=""
+HOST_MODEL=""
+HOST_DEVICE=""
+HOST_SKIN=""
+HOST_IS_SAMSUNG=0
+HOST_ROOT_MANAGER=""
+HOST_BUSYBOX=""
+HOST_WIFI_IFACE=""
+HOST_CURL=""
+HOST_GETEVENT=""
+CURL_HAS_DOH=0
+DETECT_DONE=0
 
 # ANSI colors (disabled if NO_COLOR is set)
 if [ -z "${NO_COLOR:-}" ]; then
@@ -111,17 +139,431 @@ pause_tty() {
   fi
 }
 
-check_arch() {
-  local _arch
-  _arch="$(uname -m 2>/dev/null || echo unknown)"
-  case "$_arch" in
-    aarch64|arm64) return 0 ;;
-    *)
-      if [ "$DRY_RUN" -eq 1 ]; then
-        warn "Dry-run on non-ARM64 host ($_arch). Real execution is blocked on non-ARM64 devices."
+print_install_commands() {
+  printf 'Install from Termux (keep curl outside su -c):\n' >&2
+  printf '  curl -fsSL %s | su -c sh\n' "$SELF_URL" >&2
+  printf 'If raw.githubusercontent.com does not resolve, try:\n' >&2
+  printf '  curl -fsSL %s | su -c sh\n' "$SELF_URL_JSDELIVR" >&2
+  printf '  curl -fsSL %s | su -c sh\n' "$SELF_URL_GITHUB_RAW" >&2
+  printf 'Or download to a file first, then run it:\n' >&2
+  printf '  curl -fsSL %s -o /data/local/tmp/oneui-switcher.sh && su -c "sh /data/local/tmp/oneui-switcher.sh"\n' "$SELF_URL_JSDELIVR" >&2
+  printf 'Or if already installed:\n' >&2
+  printf '  su -c %s\n' "$SELF_BIN" >&2
+}
+
+prop() {
+  # Read an Android system property. Empty when getprop is missing.
+  if command -v getprop >/dev/null 2>&1; then
+    getprop "$1" 2>/dev/null || true
+  fi
+}
+
+find_busybox() {
+  local _p
+  for _p in \
+    "$(command -v busybox 2>/dev/null || true)" \
+    /data/adb/ap/bin/busybox \
+    /data/adb/ksu/bin/busybox \
+    /data/adb/ksunext/bin/busybox \
+    /data/adb/magisk/busybox \
+    /sbin/.magisk/busybox \
+    /debug_ramdisk/.magisk/busybox \
+    /debug_ramdisk/busybox \
+    /system/xbin/busybox \
+    /system/bin/busybox \
+    /sbin/busybox
+  do
+    [ -n "$_p" ] && [ -x "$_p" ] || continue
+    printf '%s\n' "$_p"
+    return 0
+  done
+  return 1
+}
+
+bb() {
+  # Run a busybox applet from the detected busybox, if any.
+  if [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ]; then
+    "$HOST_BUSYBOX" "$@"
+    return $?
+  fi
+  return 127
+}
+
+find_curl() {
+  local _p
+  for _p in \
+    "$(command -v curl 2>/dev/null || true)" \
+    "${TERMUX_BIN}/curl" \
+    /data/data/com.termux/files/usr/bin/curl
+  do
+    [ -n "$_p" ] && [ -x "$_p" ] || continue
+    printf '%s\n' "$_p"
+    return 0
+  done
+  return 1
+}
+
+detect_root_manager() {
+  local _pkg
+  if [ -x /data/adb/apd ] || [ -d /data/adb/ap ] || [ -x /data/adb/ap/bin/busybox ]; then
+    echo "APatch"
+    return 0
+  fi
+  if [ -d /data/adb/ksu ] || [ -x /data/adb/ksud ] || [ -x /data/adb/ksu/bin/busybox ]; then
+    _pkg=""
+    if [ -r /data/system/packages.list ]; then
+      if grep -q '^com.rifsxd.ksunext ' /data/system/packages.list 2>/dev/null \
+         || grep -q '^com.rifsxd.ksunext$' /data/system/packages.list 2>/dev/null; then
+        echo "KernelSU Next"
         return 0
       fi
-      err "Unsupported CPU architecture: $_arch (requires arm64 / aarch64)."
+    fi
+    if [ -d /data/adb/ksunext ] || [ -n "$(prop persist.sys.ksunext.version)" ]; then
+      echo "KernelSU Next"
+      return 0
+    fi
+    echo "KernelSU"
+    return 0
+  fi
+  if [ -d /data/adb/magisk ] || [ -x /data/adb/magisk/magisk ] \
+     || [ -d /sbin/.magisk ] || [ -d /debug_ramdisk/.magisk ] \
+     || command -v magisk >/dev/null 2>&1; then
+    echo "Magisk"
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "unknown (su is root)"
+    return 0
+  fi
+  echo "none"
+}
+
+detect_cpu_family() {
+  local _m
+  _m="$(uname -m 2>/dev/null || echo unknown)"
+  HOST_UNAME="$_m"
+  case "$_m" in
+    aarch64|arm64) HOST_ARCH_FAMILY="arm64" ;;
+    armv7l|armv7*|armhf|armeabi-v7a|armv8l|arm) HOST_ARCH_FAMILY="armhf" ;;
+    *) HOST_ARCH_FAMILY="unsupported" ;;
+  esac
+}
+
+detect_android_ui_skin() {
+  local _man _brand _oneui _miui _hyper
+  _man="$(prop ro.product.manufacturer)"
+  _brand="$(prop ro.product.brand)"
+  HOST_MANUFACTURER="${_man:-unknown}"
+  HOST_BRAND="${_brand:-unknown}"
+  HOST_MODEL="$(prop ro.product.model)"
+  HOST_DEVICE="$(prop ro.product.device)"
+  HOST_ANDROID_REL="$(prop ro.build.version.release)"
+  HOST_ANDROID_SDK="$(prop ro.build.version.sdk)"
+  HOST_IS_SAMSUNG=0
+  HOST_SKIN="AOSP"
+  case "$(printf '%s %s' "$_man" "$_brand" | tr 'A-Z' 'a-z')" in
+    *samsung*)
+      HOST_IS_SAMSUNG=1
+      HOST_SKIN="One UI"
+      ;;
+  esac
+  _oneui="$(prop ro.build.version.oneui)"
+  [ -z "$_oneui" ] && _oneui="$(prop ro.build.version.sep)"
+  if [ -n "$_oneui" ]; then
+    HOST_IS_SAMSUNG=1
+    HOST_SKIN="One UI"
+  fi
+  if [ "$HOST_IS_SAMSUNG" -eq 0 ]; then
+    case "$(printf '%s %s' "$_man" "$_brand" | tr 'A-Z' 'a-z')" in
+      *google*) HOST_SKIN="Pixel / AOSP" ;;
+      *xiaomi*|*redmi*|*poco*)
+        _miui="$(prop ro.miui.ui.version.name)"
+        _hyper="$(prop ro.mi.os.version.name)"
+        if [ -n "$_hyper" ]; then
+          HOST_SKIN="HyperOS"
+        elif [ -n "$_miui" ]; then
+          HOST_SKIN="MIUI"
+        else
+          HOST_SKIN="Xiaomi"
+        fi
+        ;;
+      *oneplus*|*oppo*|*realme*) HOST_SKIN="OEM Android" ;;
+      "") HOST_SKIN="unknown" ;;
+    esac
+  fi
+}
+
+detect_media_root() {
+  local _uid _p _cand
+  _uid="$(id -u 2>/dev/null || echo 0)"
+  # App UIDs are not media owners; shared storage is user 0 unless a secondary
+  # user path exists.
+  MEDIA_ROOT=""
+  for _p in \
+    /data/media/0 \
+    /storage/emulated/0 \
+    /sdcard \
+    /mnt/sdcard \
+    "${EXTERNAL_STORAGE:-}" \
+    /data/media/"$_uid" \
+    /storage/emulated/"$_uid"
+  do
+    [ -n "$_p" ] && [ -d "$_p" ] || continue
+    MEDIA_ROOT="$_p"
+    break
+  done
+  if [ -z "$MEDIA_ROOT" ]; then
+    MEDIA_ROOT="/data/media/0"
+    if [ -d /data ] || [ -d /sdcard ] || [ -d /storage ]; then
+      warn "Shared storage was not found at the usual paths. Log copies will try /data/media/0/Download if that directory appears."
+    fi
+  fi
+  MEDIA_LOG_DIR="${MEDIA_ROOT}/Download/oneui-switcher-logs"
+  PUBLIC_LOG_DIRS=""
+  for _cand in \
+    "$MEDIA_LOG_DIR" \
+    /data/media/0/Download/oneui-switcher-logs \
+    /sdcard/Download/oneui-switcher-logs \
+    /storage/emulated/0/Download/oneui-switcher-logs \
+    /mnt/sdcard/Download/oneui-switcher-logs
+  do
+    case " $PUBLIC_LOG_DIRS " in
+      *" $_cand "*) continue ;;
+    esac
+    PUBLIC_LOG_DIRS="${PUBLIC_LOG_DIRS}${PUBLIC_LOG_DIRS:+ }${_cand}"
+  done
+  SDCARD_LOG_DIR="/sdcard/Download/oneui-switcher-logs"
+}
+
+detect_wifi_iface() {
+  local _wifi _n
+  _wifi="$(prop wifi.interface)"
+  case "$_wifi" in
+    ''|*[!A-Za-z0-9._-]*) _wifi="" ;;
+  esac
+  if [ -n "$_wifi" ] && [ -d "/sys/class/net/${_wifi}" ]; then
+    HOST_WIFI_IFACE="$_wifi"
+    return 0
+  fi
+  for _n in /sys/class/net/*; do
+    [ -d "$_n" ] || continue
+    if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
+      HOST_WIFI_IFACE="$(basename "$_n")"
+      return 0
+    fi
+  done
+  if [ -n "$_wifi" ]; then
+    HOST_WIFI_IFACE="$_wifi"
+    warn "Wi-Fi interface '${_wifi}' is named by Android but is not in /sys/class/net yet."
+    return 0
+  fi
+  HOST_WIFI_IFACE=""
+  if [ -d /sys/class/net ]; then
+    warn "Could not detect a Wi-Fi interface name. Guest Wi-Fi may be unavailable; restore still continues."
+  fi
+  return 1
+}
+
+list_display_nodes() {
+  local _dev _out
+  _out=""
+  for _dev in /dev/dri/card* /dev/dri/renderD* /dev/graphics/fb* /dev/fb* /dev/graphics/*; do
+    [ -e "$_dev" ] || continue
+    case " $_out " in *" $_dev "*) continue ;; esac
+    _out="${_out}${_out:+ }${_dev}"
+  done
+  printf '%s\n' "$_out"
+}
+
+list_touch_nodes() {
+  local _line _name _handlers _out _event
+  _out=""
+  if [ -r /proc/bus/input/devices ]; then
+    _name=""
+    _handlers=""
+    while IFS= read -r _line || [ -n "$_line" ]; do
+      case "$_line" in
+        N:*) _name="$_line" ;;
+        H:*) _handlers="$_line" ;;
+        "")
+          case "$_name $_handlers" in
+            *[Tt]ouch*|*[Tt]sp*|*[Tt]ouchscreen*|*" ABS="*)
+              for _event in $_handlers; do
+                case "$_event" in
+                  event[0-9]*)
+                    _out="${_out}${_out:+ }/dev/input/${_event}"
+                    ;;
+                esac
+              done
+              ;;
+          esac
+          _name=""
+          _handlers=""
+          ;;
+      esac
+    done < /proc/bus/input/devices
+  fi
+  printf '%s\n' "$_out"
+}
+
+key_bitmap_has_voldown() {
+  # $1 is the KEY= hex bitmap from /proc/bus/input/devices.
+  # KEY_VOLUMEDOWN is 114. Bitmaps are space-separated 32- or 64-bit words,
+  # most-significant word first.
+  local _bits _word _n _idx _bit _val
+  _bits="$1"
+  _n=0
+  for _word in $_bits; do
+    _n=$(( _n + 1 ))
+  done
+  [ "$_n" -gt 0 ] || return 1
+  _idx=0
+  for _word in $_bits; do
+    # Word 0 from the right holds keys 0-31 (or 0-63).
+    _bit=$(( (_n - 1 - _idx) * 32 ))
+    # If words look 64-bit (more than 8 hex digits), use 64.
+    case "$_word" in
+      ?????????*) _bit=$(( (_n - 1 - _idx) * 64 )) ;;
+    esac
+    if [ "$HOST_ARCH_FAMILY" = "arm64" ]; then
+      _bit=$(( (_n - 1 - _idx) * 64 ))
+    fi
+    if [ $(( 114 - _bit )) -ge 0 ] && [ $(( 114 - _bit )) -lt 64 ]; then
+      _val=$(( 114 - _bit ))
+      # POSIX sh cannot shift hex easily; use awk.
+      if awk -v w="$_word" -v b="$_val" 'BEGIN {
+        hex = "0x" w
+        v = strtonum(hex)
+        exit !((int(v / (2 ^ b)) % 2) == 1)
+      }' 2>/dev/null; then
+        return 0
+      fi
+      # Fallback without strtonum: busybox awk may lack it. Compare bit via printf.
+      if [ -n "${HOST_BUSYBOX:-}" ]; then
+        if "$HOST_BUSYBOX" awk -v w="$_word" -v b="$_val" 'BEGIN {
+          v = 0
+          for (i = 1; i <= length(w); i++) {
+            c = substr(w, i, 1)
+            d = index("0123456789abcdef", tolower(c)) - 1
+            if (d < 0) d = 0
+            v = v * 16 + d
+          }
+          exit !((int(v / (2 ^ b)) % 2) == 1)
+        }' 2>/dev/null; then
+          return 0
+        fi
+      fi
+    fi
+    _idx=$(( _idx + 1 ))
+  done
+  return 1
+}
+
+list_voldown_nodes() {
+  local _line _keys _handlers _event _out _ge
+  _out=""
+  HOST_GETEVENT=""
+  if command -v getevent >/dev/null 2>&1; then
+    HOST_GETEVENT="$(command -v getevent)"
+  elif [ -x /system/bin/getevent ]; then
+    HOST_GETEVENT="/system/bin/getevent"
+  fi
+  if [ -n "$HOST_GETEVENT" ]; then
+    _ge="$("$HOST_GETEVENT" -pl 2>/dev/null || true)"
+    if [ -n "$_ge" ]; then
+      _event=""
+      _out="$(printf '%s\n' "$_ge" | while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+          add\ device*|*/dev/input/event*)
+            _event="$(printf '%s\n' "$_line" | sed -n 's|.*/dev/input/\(event[0-9][0-9]*\).*|/dev/input/\1|p')"
+            ;;
+        esac
+        case "$_line" in
+          *KEY_VOLUMEDOWN*|*0072*)
+            [ -n "$_event" ] && printf '%s\n' "$_event"
+            ;;
+        esac
+      done | awk 'NF && !seen[$0]++')"
+      if [ -n "$_out" ]; then
+        printf '%s\n' "$_out"
+        return 0
+      fi
+    fi
+  fi
+  if [ -r /proc/bus/input/devices ]; then
+    _keys=""
+    _handlers=""
+    while IFS= read -r _line || [ -n "$_line" ]; do
+      case "$_line" in
+        B:\ KEY=*|B:KEY=*) _keys="${_line#*=}" ;;
+        H:*) _handlers="$_line" ;;
+        "")
+          if [ -n "$_keys" ] && key_bitmap_has_voldown "$_keys"; then
+            for _event in $_handlers; do
+              case "$_event" in
+                event[0-9]*) printf '/dev/input/%s\n' "$_event" ;;
+              esac
+            done
+          fi
+          _keys=""
+          _handlers=""
+          ;;
+      esac
+    done < /proc/bus/input/devices
+  fi
+}
+
+detect_host() {
+  [ "$DETECT_DONE" -eq 1 ] && return 0
+  detect_cpu_family
+  detect_android_ui_skin
+  HOST_ROOT_MANAGER="$(detect_root_manager)"
+  HOST_BUSYBOX="$(find_busybox 2>/dev/null || true)"
+  HOST_CURL="$(find_curl 2>/dev/null || true)"
+  detect_media_root
+  detect_wifi_iface || true
+  if [ -n "$HOST_CURL" ]; then
+    if "$HOST_CURL" --help all 2>/dev/null | grep -q -- '--doh-url' \
+       || "$HOST_CURL" --help 2>/dev/null | grep -q -- '--doh-url'; then
+      CURL_HAS_DOH=1
+    fi
+  fi
+  DETECT_DONE=1
+}
+
+print_detect_summary() {
+  info "Detected CPU: ${HOST_UNAME:-unknown} (${HOST_ARCH_FAMILY:-unknown})"
+  info "Detected Android: ${HOST_ANDROID_REL:-unknown} (SDK ${HOST_ANDROID_SDK:-unknown}), skin ${HOST_SKIN:-unknown}"
+  info "Detected device: ${HOST_MANUFACTURER:-unknown} ${HOST_MODEL:-unknown} (${HOST_DEVICE:-unknown})"
+  info "Detected root manager: ${HOST_ROOT_MANAGER:-unknown}"
+  if [ -n "${HOST_BUSYBOX:-}" ]; then
+    info "Detected busybox: $HOST_BUSYBOX"
+  else
+    warn "No busybox binary found in Magisk, KernelSU, KernelSU Next, APatch, or PATH."
+  fi
+  if [ -n "${HOST_WIFI_IFACE:-}" ]; then
+    info "Detected Wi-Fi interface: $HOST_WIFI_IFACE"
+  fi
+  info "Detected shared storage: ${MEDIA_ROOT:-unknown}"
+}
+
+check_arch() {
+  detect_cpu_family
+  case "$HOST_ARCH_FAMILY" in
+    arm64) return 0 ;;
+    armhf)
+      warn "This phone reports 32-bit ARM userspace (${HOST_UNAME}). ARM64 is the primary target."
+      warn "A 32-bit (armhf/armv7) guest is used only when a matching rootfs is published."
+      return 0
+      ;;
+    *)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        warn "Dry-run on unsupported CPU (${HOST_UNAME}). Real execution is blocked on this architecture."
+        return 0
+      fi
+      err "Unsupported CPU architecture: ${HOST_UNAME}."
+      err "This experimental switcher supports arm64/aarch64 first, and armhf/armv7 when a matching rootfs exists."
+      err "No flash or partition change was made."
       exit 1
       ;;
   esac
@@ -133,18 +575,51 @@ check_root() {
     return 0
   fi
   if [ "$(id -u)" -ne 0 ]; then
-    err "Root privileges (su) are required."
-    printf 'Run from Termux (Termux curl downloads, root runs it):\n' >&2
-    printf '  curl -fsSL %s | su -c sh\n' "$SELF_URL" >&2
-    printf 'Or if already installed:\n' >&2
-    printf '  su -c %s\n' "$SELF_BIN" >&2
+    err "Root is required. This experimental switcher does not work on unrooted phones."
+    print_install_commands
     exit 1
   fi
+}
+
+check_android_version() {
+  local _sdk
+  detect_host
+  _sdk="${HOST_ANDROID_SDK:-}"
+  case "$_sdk" in
+    ''|*[!0-9]*)
+      warn "Could not read the Android SDK version. Continuing; restore still works with reboot."
+      return 0
+      ;;
+  esac
+  if [ "$_sdk" -lt 28 ]; then
+    err "Android ${HOST_ANDROID_REL:-?} (SDK ${_sdk}) is older than the supported range (Android 9 / SDK 28 and up)."
+    err "The Android UI was not stopped. Reboot is still a safe way back if a previous session is stuck."
+    return 1
+  fi
+  return 0
+}
+
+rootfs_available_for_arch() {
+  # Current published Nura and PrismOS tarballs are ARM64 only.
+  case "$HOST_ARCH_FAMILY" in
+    arm64) return 0 ;;
+    armhf)
+      err "No armhf/armv7 rootfs is published for Nura 26.12 or PrismOS 0.4.2."
+      err "This 32-bit userspace (${HOST_UNAME}) cannot run the ARM64 guest images."
+      err "The Android UI was not touched."
+      return 1
+      ;;
+    *)
+      err "No guest rootfs is available for architecture ${HOST_UNAME}."
+      return 1
+      ;;
+  esac
 }
 
 ensure_dirs() {
   local _d _parent
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
+  detect_media_root
   mkdir -p "$BIN_DIR" "$ROOTFS_DIR" "$CACHE_DIR" "$STATE_DIR" "$DATA_LOG_DIR"
   for _d in $PUBLIC_LOG_DIRS; do
     _parent="$(dirname "$_d")"
@@ -198,7 +673,7 @@ EOF
 }
 
 self_install() {
-  local _self
+  local _self _gotver
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
   ensure_dirs
   recover_stray_rootfs
@@ -211,9 +686,19 @@ self_install() {
   elif [ "$_self" != "$SELF_BIN" ]; then
     # Run from a pipe (curl ... | su -c sh): $0 is "sh", so re-download the
     # published script and ALWAYS replace an older installed copy.
-    if command -v curl >/dev/null 2>&1; then
-      if curl -fsSL "$SELF_URL" -o "${SELF_BIN}.tmp" 2>/dev/null && head -n 1 "${SELF_BIN}.tmp" | grep -q '^#!/bin/sh'; then
-        if ! cmp -s "${SELF_BIN}.tmp" "$SELF_BIN" 2>/dev/null; then
+    if download_first_ok "${SELF_BIN}.tmp" 25 \
+         "$SELF_URL" \
+         "$SELF_URL_JSDELIVR" \
+         "$SELF_URL_RELEASE" \
+         "$SELF_URL_GITHUB_RAW"; then
+      if head -n 1 "${SELF_BIN}.tmp" | grep -q '^#!/bin/sh'; then
+        _gotver="$(sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "${SELF_BIN}.tmp" | head -n 1)"
+        if [ -n "$_gotver" ] && [ "$_gotver" != "$VERSION" ]; then
+          # A GitHub release asset can lag behind main. Never replace this
+          # process with an older published script.
+          warn "Mirror returned switcher ${_gotver}, running ${VERSION}; ignoring that copy."
+          rm -f "${SELF_BIN}.tmp"
+        elif ! cmp -s "${SELF_BIN}.tmp" "$SELF_BIN" 2>/dev/null; then
           mv "${SELF_BIN}.tmp" "$SELF_BIN" && chmod 755 "$SELF_BIN"
           ok "Installed/updated $SELF_BIN"
         else
@@ -221,7 +706,14 @@ self_install() {
         fi
       else
         rm -f "${SELF_BIN}.tmp"
-        warn "Could not refresh $SELF_BIN from $SELF_URL"
+        warn "Downloaded file was not the switcher script."
+      fi
+    else
+      rm -f "${SELF_BIN}.tmp"
+      warn "Could not refresh $SELF_BIN from the download mirrors."
+      print_install_commands
+      if [ -x "$SELF_BIN" ]; then
+        warn "Keeping the already installed copy at $SELF_BIN."
       fi
     fi
   fi
@@ -244,6 +736,8 @@ verify_sha256() {
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     _got="$(sha256sum "$_file" | awk '{print $1}')"
+  elif [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ]; then
+    _got="$("$HOST_BUSYBOX" sha256sum "$_file" | awk '{print $1}')"
   elif command -v busybox >/dev/null 2>&1; then
     _got="$(busybox sha256sum "$_file" | awk '{print $1}')"
   else
@@ -260,19 +754,152 @@ verify_sha256() {
   return 0
 }
 
-download_verified() {
-  local _url _dest _sha
+curl_resolve_args() {
+  # Print curl --resolve args for host $1 using a public DNS hint, if possible.
+  local _host _ip _line
+  _host="$1"
+  _ip=""
+  if command -v nslookup >/dev/null 2>&1; then
+    _line="$(nslookup "$_host" 1.1.1.1 2>/dev/null | awk '/^Address: / { print $2 }' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -n 1)"
+    [ -n "$_line" ] && _ip="$_line"
+    if [ -z "$_ip" ]; then
+      _line="$(nslookup "$_host" 8.8.8.8 2>/dev/null | awk '/^Address: / { print $2 }' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -n 1)"
+      [ -n "$_line" ] && _ip="$_line"
+    fi
+  fi
+  if [ -z "$_ip" ] && [ -n "${HOST_BUSYBOX:-}" ]; then
+    _line="$("$HOST_BUSYBOX" nslookup "$_host" 1.1.1.1 2>/dev/null | awk '/^Address: / { print $2 }' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -n 1)"
+    [ -n "$_line" ] && _ip="$_line"
+  fi
+  if [ -n "$_ip" ]; then
+    printf -- '--resolve %s:443:%s --resolve %s:80:%s' "$_host" "$_ip" "$_host" "$_ip"
+  fi
+}
+
+url_host() {
+  printf '%s\n' "$1" | sed -n 's|^[a-zA-Z][a-zA-Z0-9+.-]*://\([^/]*\).*|\1|p'
+}
+
+curl_fetch() {
+  # Fetch $1 to $2. $3 is max seconds (0 = no max). Short connect timeout.
+  local _url _dest _max _curl _host _resolve _rc
   _url="$1"
   _dest="$2"
-  _sha="$3"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] curl -fSL -o $_dest $_url (sha256: $_sha)"
-    return 0
-  fi
-  if ! command -v curl >/dev/null 2>&1; then
+  _max="${3:-0}"
+  _curl="${HOST_CURL:-}"
+  [ -n "$_curl" ] || _curl="$(find_curl 2>/dev/null || true)"
+  if [ -z "$_curl" ]; then
     err "curl is required to download components. Install curl (e.g. pkg install curl in Termux)."
     return 1
   fi
+  HOST_CURL="$_curl"
+  _rc=1
+  if [ "$_max" -gt 0 ] 2>/dev/null; then
+    "$_curl" -fL --connect-timeout 8 --max-time "$_max" --retry 1 --retry-delay 1 -o "$_dest" "$_url" && return 0
+  else
+    "$_curl" -fL --connect-timeout 8 --retry 1 --retry-delay 1 -o "$_dest" "$_url" && return 0
+  fi
+  _rc=$?
+  warn "Download failed from ${_url} (curl exit ${_rc}). Trying DNS fallbacks..."
+  _host="$(url_host "$_url")"
+  if [ "$CURL_HAS_DOH" -eq 1 ]; then
+    if [ "$_max" -gt 0 ] 2>/dev/null; then
+      "$_curl" -fL --connect-timeout 8 --max-time "$_max" --doh-url https://1.1.1.1/dns-query -o "$_dest" "$_url" && return 0
+      "$_curl" -fL --connect-timeout 8 --max-time "$_max" --doh-url https://dns.google/dns-query -o "$_dest" "$_url" && return 0
+    else
+      "$_curl" -fL --connect-timeout 8 --doh-url https://1.1.1.1/dns-query -o "$_dest" "$_url" && return 0
+      "$_curl" -fL --connect-timeout 8 --doh-url https://dns.google/dns-query -o "$_dest" "$_url" && return 0
+    fi
+  fi
+  if [ -n "$_host" ]; then
+    _resolve="$(curl_resolve_args "$_host")"
+    if [ -n "$_resolve" ]; then
+      info "Retrying ${_host} with a public DNS hint..."
+      # $_resolve is a small set of --resolve flags built by this script.
+      # shellcheck disable=SC2086
+      if [ "$_max" -gt 0 ] 2>/dev/null; then
+        "$_curl" -fL --connect-timeout 8 --max-time "$_max" $_resolve -o "$_dest" "$_url" && return 0
+      else
+        "$_curl" -fL --connect-timeout 8 $_resolve -o "$_dest" "$_url" && return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+download_first_ok() {
+  # Download the first URL that succeeds. $1 dest, $2 max seconds, rest URLs.
+  local _dest _max _url _seen
+  _dest="$1"
+  _max="$2"
+  shift 2
+  _seen=""
+  for _url in "$@"; do
+    [ -n "$_url" ] || continue
+    case " $_seen " in *" $_url "*) continue ;; esac
+    _seen="$_seen $_url"
+    info "Trying ${_url}"
+    rm -f "$_dest"
+    if curl_fetch "$_url" "$_dest" "$_max"; then
+      if [ -s "$_dest" ]; then
+        ok "Downloaded from ${_url}"
+        return 0
+      fi
+    fi
+    rm -f "$_dest"
+  done
+  err "All download mirrors failed."
+  print_install_commands
+  return 1
+}
+
+mirror_urls_for() {
+  # Print mirror URLs for a known artifact, one per line.
+  # Order: raw.githubusercontent.com, jsDelivr, GitHub release asset, github.com raw.
+  local _kind _file
+  _kind="$1"
+  _file="$2"
+  case "$_kind" in
+    self)
+      printf '%s\n' "$SELF_URL"
+      printf '%s\n' "$SELF_URL_JSDELIVR"
+      printf '%s\n' "$SELF_URL_RELEASE"
+      printf '%s\n' "$SELF_URL_GITHUB_RAW"
+      ;;
+    release)
+      printf '%s\n' "https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}/${_file}"
+      printf '%s\n' "https://cdn.jsdelivr.net/gh/${REPO_SLUG}@${REPO_BRANCH}/${_file}"
+      printf '%s\n' "${RELEASE_BASE}/${_file}"
+      printf '%s\n' "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${_file}"
+      printf '%s\n' "https://github.com/${REPO_SLUG}/raw/${REPO_BRANCH}/${_file}"
+      ;;
+    zygone)
+      printf '%s\n' "https://raw.githubusercontent.com/ravindu644/zygone/main/${_file}"
+      printf '%s\n' "https://cdn.jsdelivr.net/gh/ravindu644/zygone@v1.6.0/${_file}"
+      printf '%s\n' "$ZYGONE_URL"
+      printf '%s\n' "https://github.com/ravindu644/zygone/releases/download/v1.6.0/${_file}"
+      printf '%s\n' "https://github.com/ravindu644/zygone/raw/main/${_file}"
+      ;;
+  esac
+}
+
+download_verified() {
+  local _url _dest _sha _kind _file _max _ok _try _list
+  _url="$1"
+  _dest="$2"
+  _sha="$3"
+  _kind="${4:-}"
+  _file="$(basename "$_dest")"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "[DRY-RUN] download with mirrors -o $_dest $_url (sha256: $_sha)"
+    return 0
+  fi
+  detect_host
+  if [ -z "${HOST_CURL:-}" ]; then
+    err "curl is required to download components. Install curl (e.g. pkg install curl in Termux)."
+    return 1
+  fi
+  mkdir -p "$CACHE_DIR" 2>/dev/null || true
   if [ -f "$_dest" ]; then
     if verify_sha256 "$_dest" "$_sha" >/dev/null 2>&1; then
       ok "Using cached verified file: $_dest"
@@ -280,18 +907,43 @@ download_verified() {
     fi
     rm -f "$_dest"
   fi
-  info "Downloading $(basename "$_dest")..."
-  if ! curl -fL --progress-bar --retry 3 -o "$_dest.part" "$_url"; then
-    rm -f "$_dest.part"
-    err "Download failed: $_url"
-    return 1
+  info "Downloading ${_file}..."
+  _max=0
+  case "$_file" in
+    *.zip|oneui-switcher.sh) _max=90 ;;
+  esac
+  _list="${CACHE_DIR}/mirrors.$$"
+  if [ -n "$_kind" ]; then
+    mirror_urls_for "$_kind" "$_file" > "$_list" 2>/dev/null || printf '%s\n' "$_url" > "$_list"
+    if ! grep -qx "$_url" "$_list" 2>/dev/null; then
+      printf '%s\n' "$_url" >> "$_list"
+    fi
+  else
+    printf '%s\n' "$_url" > "$_list"
   fi
-  mv "$_dest.part" "$_dest"
-  if ! verify_sha256 "$_dest" "$_sha"; then
-    rm -f "$_dest"
-    return 1
+  _ok=0
+  while IFS= read -r _try || [ -n "$_try" ]; do
+    [ -n "$_try" ] || continue
+    info "Trying ${_try}"
+    rm -f "${_dest}.part"
+    if curl_fetch "$_try" "${_dest}.part" "$_max"; then
+      mv "${_dest}.part" "$_dest"
+      if verify_sha256 "$_dest" "$_sha"; then
+        _ok=1
+        break
+      fi
+      warn "Checksum failed for ${_try}; trying the next mirror."
+      rm -f "$_dest"
+    fi
+    rm -f "${_dest}.part"
+  done < "$_list"
+  rm -f "$_list"
+  if [ "$_ok" -eq 1 ]; then
+    return 0
   fi
-  return 0
+  err "Download failed for ${_file} from every mirror."
+  print_install_commands
+  return 1
 }
 
 detect_runtime() {
@@ -328,9 +980,10 @@ is_distro_installed() {
 
 install_zygone() {
   local _zip _tmp _found
-  info "Installing Zygone v1.6.0 (native Android Wayland display + One UI takeover)..."
+  detect_host
+  info "Installing Zygone v1.6.0 (native Android Wayland display + Android UI takeover)..."
   _zip="${CACHE_DIR}/${ZYGONE_ZIP}"
-  download_verified "$ZYGONE_URL" "$_zip" "$ZYGONE_SHA256" || return 1
+  download_verified "$ZYGONE_URL" "$_zip" "$ZYGONE_SHA256" zygone || return 1
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
 
   _tmp="${CACHE_DIR}/zygone-extract"
@@ -338,6 +991,8 @@ install_zygone() {
   mkdir -p "$_tmp" "${ZYGONE_DIR}/bin"
   if command -v unzip >/dev/null 2>&1; then
     unzip -qo "$_zip" -d "$_tmp"
+  elif [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ]; then
+    "$HOST_BUSYBOX" unzip -qo "$_zip" -d "$_tmp"
   elif command -v busybox >/dev/null 2>&1; then
     busybox unzip -qo "$_zip" -d "$_tmp"
   else
@@ -347,8 +1002,11 @@ install_zygone() {
 
   _found="$(find "$_tmp" -type f -name 'zygone' | head -n 1)"
   if [ -z "$_found" ] || [ ! -f "$_found" ]; then
-    err "Could not locate arm64 zygone binary inside $ZYGONE_ZIP."
+    err "Could not locate the zygone binary inside $ZYGONE_ZIP."
     return 1
+  fi
+  if [ "${HOST_ARCH_FAMILY:-}" = "armhf" ]; then
+    warn "Zygone's published zip is built for ARM64. A 32-bit userspace may not be able to run it."
   fi
   cp "$_found" "$ZYGONE_BIN"
   chown 0:0 "$ZYGONE_BIN" 2>/dev/null || true
@@ -668,7 +1326,7 @@ install_guest_helpers() {
   mkdir -p "${_rootfs}/usr/local/bin" "${_rootfs}/etc/phosh"
   cat > "${_rootfs}/usr/local/bin/back-to-oneui" <<'EOF'
 #!/bin/sh
-echo "Returning to One UI..."
+echo "Returning to Android..."
 touch /run/oneui-switcher-return 2>/dev/null || true
 pkill -TERM phosh 2>/dev/null || true
 pkill -TERM phoc 2>/dev/null || true
@@ -762,10 +1420,16 @@ install_distro() {
       _sha="$PRISM_SHA256"
       ;;
     runtime)
+      detect_host
       install_zygone
       return 0
       ;;
     all)
+      detect_host
+      if ! rootfs_available_for_arch; then
+        install_zygone || true
+        return 1
+      fi
       install_zygone
       install_distro nura
       install_distro prismos
@@ -778,12 +1442,16 @@ install_distro() {
   esac
 
   ensure_dirs
+  detect_host
+  if ! rootfs_available_for_arch; then
+    return 1
+  fi
   if [ ! -x "$ZYGONE_BIN" ]; then
     install_zygone || warn "Zygone install failed; continuing with distro install."
   fi
 
   info "Installing $_label..."
-  download_verified "$_url" "$_file" "$_sha" || return 1
+  download_verified "$_url" "$_file" "$_sha" release || return 1
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[DRY-RUN] Would extract $_file into ${ROOTFS_DIR}/${_d}"
     return 0
@@ -827,6 +1495,11 @@ extract_rootfs() {
   if [ -x "${TERMUX_BIN}/tar" ] && "${TERMUX_BIN}/tar" --version 2>/dev/null | grep -q 'GNU tar'; then
     info "Extracting with Termux GNU tar..."
     "${TERMUX_BIN}/tar" --numeric-owner -xzpf "$_arc" -C "$_to"
+    return $?
+  fi
+  if [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ] && "$HOST_BUSYBOX" tar --help 2>&1 | grep -q 'tar'; then
+    info "Extracting with busybox tar (${HOST_BUSYBOX})..."
+    "$HOST_BUSYBOX" tar -xzpf "$_arc" -C "$_to"
     return $?
   fi
   if command -v busybox >/dev/null 2>&1 && busybox tar --help 2>&1 | grep -q 'tar'; then
@@ -982,7 +1655,7 @@ write_switch_diagnostics() {
   _display="$3"
   {
     echo "================================================================"
-    echo "One UI Linux Switcher v${VERSION} — Switch Diagnostic Log"
+    echo "One UI Linux Switcher v${VERSION} experimental — Switch Diagnostic Log"
     echo "Timestamp: $(date -Iseconds 2>/dev/null || date)"
     echo "Target Distro: ${_distro}"
     echo "Selected Runtime: ${_runtime}"
@@ -992,11 +1665,18 @@ write_switch_diagnostics() {
     echo "--- DEVICE & KERNEL ---"
     uname -a 2>&1 || true
     cat /proc/version 2>&1 || true
+    echo "Arch family: ${HOST_ARCH_FAMILY:-unknown}"
+    echo "Root manager: ${HOST_ROOT_MANAGER:-unknown}"
+    echo "BusyBox: ${HOST_BUSYBOX:-none}"
+    echo "Wi-Fi iface: ${HOST_WIFI_IFACE:-unknown}"
+    echo "Shared storage: ${MEDIA_ROOT:-unknown}"
+    echo "Skin: ${HOST_SKIN:-unknown} samsung=${HOST_IS_SAMSUNG:-0}"
     if command -v getprop >/dev/null 2>&1; then
       echo "Model: $(getprop ro.product.model 2>/dev/null)"
       echo "Device: $(getprop ro.product.device 2>/dev/null)"
+      echo "Manufacturer: $(getprop ro.product.manufacturer 2>/dev/null)"
       echo "Android: $(getprop ro.build.version.release 2>/dev/null) (SDK $(getprop ro.build.version.sdk 2>/dev/null))"
-      echo "OneUI/Build: $(getprop ro.build.display.id 2>/dev/null)"
+      echo "Build: $(getprop ro.build.display.id 2>/dev/null)"
     fi
     echo ""
     echo "--- NAMESPACES & CGROUPS ---"
@@ -1008,11 +1688,18 @@ write_switch_diagnostics() {
     echo ""
     echo "--- DISPLAY DEVICES (/dev/fb*, /dev/graphics/*, /dev/dri/*) ---"
     ls -la /dev/fb* /dev/graphics/* /dev/dri/* 2>&1 || true
+    echo "Detected display nodes: $(list_display_nodes)"
+    echo "Detected touch nodes: $(list_touch_nodes)"
+    echo "Detected Volume Down nodes: $(list_voldown_nodes | tr '\n' ' ')"
     echo ""
     echo "--- INPUT DEVICES (/dev/input/*) ---"
     ls -la /dev/input/* 2>&1 || true
     if [ -r /proc/bus/input/devices ]; then
-      grep -E '^(I:|N:|H:)' /proc/bus/input/devices 2>&1 || true
+      grep -E '^(I:|N:|H:|B: KEY)' /proc/bus/input/devices 2>&1 || true
+    fi
+    if [ -n "${HOST_GETEVENT:-}" ]; then
+      echo "--- GETEVENT -PL ---"
+      "$HOST_GETEVENT" -pl 2>&1 | head -n 80 || true
     fi
     echo ""
     echo "--- ZYGONE CHECK ---"
@@ -1046,10 +1733,77 @@ escape_app_cgroup() {
 }
 
 android_ui_running() {
+  # SurfaceFlinger often stays up during a Zygone takeover, so it is not used
+  # as the "Android UI is back" signal. zygote / system_server are.
   pidof zygote >/dev/null 2>&1 \
     || pidof zygote64 >/dev/null 2>&1 \
+    || pidof zygote_secondary >/dev/null 2>&1 \
     || pidof system_server >/dev/null 2>&1 \
-    || [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ]
+    || [ "$(prop init.svc.zygote)" = "running" ] \
+    || [ "$(prop init.svc.zygote64)" = "running" ]
+}
+
+svc_start() {
+  # Start an Android init service if the start/setprop tools exist.
+  local _svc
+  _svc="$1"
+  [ -n "$_svc" ] || return 0
+  start "$_svc" 2>/dev/null || true
+  if command -v setprop >/dev/null 2>&1; then
+    setprop "ctl.start" "$_svc" 2>/dev/null || true
+  fi
+}
+
+svc_stop() {
+  local _svc
+  _svc="$1"
+  [ -n "$_svc" ] || return 0
+  stop "$_svc" 2>/dev/null || true
+  if command -v setprop >/dev/null 2>&1; then
+    setprop "ctl.stop" "$_svc" 2>/dev/null || true
+  fi
+}
+
+samsung_wake_touch() {
+  # Samsung-only: One UI can leave the touchscreen disabled after the screen
+  # turns off. Other vendors use different nodes; do not write those here.
+  local _n
+  [ "${HOST_IS_SAMSUNG:-0}" -eq 1 ] || return 0
+  for _n in /sys/class/sec/tsp/input/enabled \
+            /sys/class/sec/tsp1/input/enabled \
+            /sys/class/sec_touchscreen/enabled; do
+    if [ -w "$_n" ]; then
+      echo 1 > "$_n" 2>/dev/null || true
+    fi
+  done
+}
+
+start_android_ui() {
+  # Generic restore of the Android UI. Zygone stop is tried first by the
+  # caller. These starts cover AOSP, Pixel, Xiaomi, Samsung, and others.
+  echo "[RESTORE] Starting Android framework services (zygote / SurfaceFlinger)..."
+  svc_start surfaceflinger
+  svc_start zygote
+  svc_start zygote64
+  svc_start zygote_secondary
+  svc_start bootanim
+  # Bare "start" asks init to start stopped services on many Android builds.
+  start 2>/dev/null || true
+  if [ "${HOST_IS_SAMSUNG:-0}" -eq 1 ]; then
+    echo "[RESTORE] Samsung / One UI detected; applying Samsung touch wake."
+    samsung_wake_touch
+    svc_start surfaceflinger
+    svc_start zygote
+  fi
+}
+
+stop_android_ui_generic() {
+  # Last-resort stop of the framework only. SurfaceFlinger is left running
+  # because Zygone draws through it; stopping it can blank the panel.
+  echo "[DISPLAY] Android framework still looks running; asking init to stop zygote..."
+  svc_stop zygote
+  svc_stop zygote64
+  svc_stop zygote_secondary
 }
 
 proc_cmdline() {
@@ -1171,15 +1925,33 @@ stop_guest_daemons() {
 }
 
 wifi_iface_name() {
-  local _wifi
-  _wifi=""
-  if command -v getprop >/dev/null 2>&1; then
-    _wifi="$(getprop wifi.interface 2>/dev/null || true)"
+  local _wifi _n
+  if [ -n "${HOST_WIFI_IFACE:-}" ]; then
+    printf '%s\n' "$HOST_WIFI_IFACE"
+    return 0
   fi
+  detect_wifi_iface >/dev/null 2>&1 || true
+  if [ -n "${HOST_WIFI_IFACE:-}" ]; then
+    printf '%s\n' "$HOST_WIFI_IFACE"
+    return 0
+  fi
+  _wifi="$(prop wifi.interface)"
   case "$_wifi" in
-    ''|*[!A-Za-z0-9._-]*) _wifi="wlan0" ;;
+    ''|*[!A-Za-z0-9._-]*) _wifi="" ;;
   esac
-  printf '%s\n' "$_wifi"
+  if [ -n "$_wifi" ]; then
+    printf '%s\n' "$_wifi"
+    return 0
+  fi
+  for _n in /sys/class/net/*; do
+    [ -d "$_n" ] || continue
+    if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
+      basename "$_n"
+      return 0
+    fi
+  done
+  echo "[WIFI] No Wi-Fi interface detected; using wlan0 as a last guess." >&2
+  printf '%s\n' "wlan0"
 }
 
 unblock_wifi_rfkill() {
@@ -1220,7 +1992,7 @@ prepare_wifi_for_guest() {
     ip link set "$_wifi" up 2>/dev/null || true
     echo "[WIFI] ${_wifi} after takeover: $(cat /sys/class/net/${_wifi}/operstate 2>/dev/null || echo unknown)"
   else
-    echo "[WIFI] ${_wifi} is missing after takeover; guest will try to recreate it."
+    echo "[WIFI] ${_wifi:-unknown} is missing after takeover; guest will try to recreate it."
   fi
   for _n in /sys/class/net/*; do
     [ -d "$_n" ] || continue
@@ -1257,7 +2029,7 @@ watch_android_return() {
   _seen_down=0
   while :; do
     if [ -f "${_rootfs}/run/oneui-switcher-return" ] || [ -f "${STATE_DIR}/return-requested" ]; then
-      echo "[WATCH] Return to One UI requested."
+      echo "[WATCH] Return to Android requested."
       _k=0
       while [ "$_k" -lt 4 ]; do
         kill_guest_desktops TERM
@@ -1344,7 +2116,14 @@ restore_oneui() {
     return 0
   fi
   trap '' TERM INT
-  echo "[RESTORE] Restoring One UI at $(date -Iseconds 2>/dev/null || date)..."
+  detect_host
+  echo "[RESTORE] Restoring the Android UI (${HOST_SKIN:-Android}) at $(date -Iseconds 2>/dev/null || date)..."
+  if [ -n "${HWKEY_PID:-}" ]; then
+    kill "$HWKEY_PID" 2>/dev/null || true
+  fi
+  if [ -f "${STATE_DIR}/hwkey.pid" ]; then
+    kill "$(cat "${STATE_DIR}/hwkey.pid" 2>/dev/null)" 2>/dev/null || true
+  fi
   kill_guest_desktops TERM
   stop_guest_daemons
   restore_ip_forward
@@ -1369,14 +2148,20 @@ restore_oneui() {
 
   sleep 2
   if ! android_ui_running; then
-    echo "[RESTORE] Android UI not running after zygone stop; asking Android to start it..."
-    start 2>/dev/null || true
+    echo "[RESTORE] Android UI not running after zygone stop; starting framework services..."
+    start_android_ui
+    sleep 2
   fi
+  if ! android_ui_running; then
+    echo "[RESTORE] Android UI still not running; retrying generic start."
+    start_android_ui
+  fi
+  samsung_wake_touch
   restore_android_wifi
 
   rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested" "${STATE_DIR}/hwkey.pid" "${STATE_DIR}/daemon.pid"
   RESTORED_ONCE=1
-  echo "[RESTORE] One UI restore sequence complete."
+  echo "[RESTORE] Android UI restore sequence complete. If the screen stays dark, reboot; a reboot always returns to Android."
 }
 
 bind_mount() {
@@ -1414,7 +2199,16 @@ make_mounts_private() {
     _try_private "$_m" -o rprivate / && return 0
     _try_private "$_m" --make-rprivate none / && return 0
   done
-  for _bb in "$(command -v busybox 2>/dev/null)" /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /system/xbin/busybox; do
+  for _bb in \
+    "${HOST_BUSYBOX:-}" \
+    "$(command -v busybox 2>/dev/null)" \
+    /data/adb/ap/bin/busybox \
+    /data/adb/ksu/bin/busybox \
+    /data/adb/ksunext/bin/busybox \
+    /data/adb/magisk/busybox \
+    /sbin/.magisk/busybox \
+    /system/xbin/busybox
+  do
     [ -n "$_bb" ] && [ -x "$_bb" ] || continue
     _try_private "$_bb" mount -o rprivate / && return 0
     _try_private "$_bb" mount --make-rprivate / && return 0
@@ -1690,6 +2484,7 @@ EOF
     fi
   fi
 
+  printf '%s\n' "$(wifi_iface_name)" > "${_rf}/tmp/oneui-wifi-iface" 2>/dev/null || true
   cat > "${_rf}/tmp/oneui-start-daemons.sh" <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -1774,6 +2569,9 @@ done
 
 # Recreate a missing Wi-Fi interface from its phy when the driver dropped it.
 _wifi=""
+if [ -r /tmp/oneui-wifi-iface ]; then
+  _wifi="$(cat /tmp/oneui-wifi-iface 2>/dev/null || true)"
+fi
 for _n in /sys/class/net/*; do
   [ -d "$_n" ] || continue
   if [ -d "${_n}/wireless" ] || [ -d "${_n}/phy80211" ]; then
@@ -1782,10 +2580,11 @@ for _n in /sys/class/net/*; do
   fi
 done
 if [ -z "$_wifi" ] && [ -d /sys/class/ieee80211 ]; then
+  [ -n "$_wifi" ] || _wifi="wlan0"
   for _phy in /sys/class/ieee80211/*; do
     [ -d "$_phy" ] || continue
     if command -v iw >/dev/null 2>&1; then
-      iw phy "$(basename "$_phy")" interface add wlan0 type managed >> "$LOG" 2>&1 || true
+      iw phy "$(basename "$_phy")" interface add "$_wifi" type managed >> "$LOG" 2>&1 || true
     fi
     break
   done
@@ -1905,15 +2704,66 @@ EOF
   chmod 755 "${_rf}/tmp/oneui-start-daemons.sh"
 }
 
+watch_voldown_escape() {
+  # Backup Volume Down escape. Zygone already watches this key; this watcher
+  # scans every matching /dev/input node so a device-specific event number is
+  # never hardcoded. Hold Volume Down for 5 seconds to request restore.
+  local _nodes _held _now _line _ge _elog _gpid
+  _nodes="$(list_voldown_nodes)"
+  if [ -z "$_nodes" ]; then
+    echo "[WATCH] Volume Down key was not found on /dev/input. Use back-to-oneui, reboot, or oneui-switcher back."
+    return 0
+  fi
+  echo "[WATCH] Volume Down nodes: $(printf '%s' "$_nodes" | tr '\n' ' ')"
+  _ge="${HOST_GETEVENT:-}"
+  if [ -z "$_ge" ]; then
+    echo "[WATCH] getevent is missing; Volume Down backup watcher cannot read keys. Zygone, back-to-oneui, and reboot still restore Android."
+    return 0
+  fi
+  _held=0
+  _elog="${STATE_DIR}/voldown.events"
+  : > "$_elog" 2>/dev/null || true
+  # Stream labelled events from every input node. A hold produces DOWN and then
+  # silence until UP, so the timer cannot depend on more key events arriving.
+  "$_ge" -ql >> "$_elog" 2>/dev/null &
+  _gpid=$!
+  while :; do
+    if [ -f "${STATE_DIR}/return-requested" ]; then
+      kill "$_gpid" 2>/dev/null || true
+      return 0
+    fi
+    _line="$(grep KEY_VOLUMEDOWN "$_elog" 2>/dev/null | tail -n 1 || true)"
+    _now="$(date +%s 2>/dev/null || echo 0)"
+    case "$_line" in
+      *DOWN*)
+        [ "$_held" -eq 0 ] && _held="$_now"
+        ;;
+      *UP*)
+        _held=0
+        ;;
+    esac
+    if [ "$_held" -gt 0 ] 2>/dev/null && [ "$_now" -gt 0 ] 2>/dev/null; then
+      if [ $(( _now - _held )) -ge 5 ]; then
+        echo "[WATCH] Volume Down held for 5 seconds; requesting Android restore."
+        touch "${STATE_DIR}/return-requested" 2>/dev/null || true
+        kill "$_gpid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+}
+
 daemon_cleanup() {
   echo "[RESTORE] Switch process exiting; cleaning up."
   if [ -n "${DAEMON_WATCH_PID:-}" ]; then kill "$DAEMON_WATCH_PID" 2>/dev/null || true; fi
   if [ -n "${DAEMON_SYNC_PID:-}" ]; then kill "$DAEMON_SYNC_PID" 2>/dev/null || true; fi
+  if [ -n "${HWKEY_PID:-}" ]; then kill "$HWKEY_PID" 2>/dev/null || true; fi
   if [ "${DAEMON_ACTIVE:-0}" = "1" ]; then
     if [ "${DAEMON_TOOK_OVER:-0}" = "1" ]; then
       restore_oneui
     else
-      echo "[RESTORE] One UI was not stopped; unmounting guest only."
+      echo "[RESTORE] The Android UI was not stopped; unmounting guest only."
       unmount_guest "${ROOTFS_DIR}/nura" || true
       unmount_guest "${ROOTFS_DIR}/prismos" || true
       rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
@@ -1953,14 +2803,28 @@ daemon_switch() {
     make_mounts_private
   fi
 
+  detect_host
   _runtime="$(detect_runtime)"
   _display="$(detect_display_backend)"
 
   write_switch_diagnostics "$_distro" "$_runtime" "$_display"
   sync_log_to_sdcard "$_log_file"
 
+  echo "[DETECT] display nodes: $(list_display_nodes)"
+  echo "[DETECT] touch nodes: $(list_touch_nodes)"
+  echo "[DETECT] Volume Down nodes: $(list_voldown_nodes | tr '\n' ' ')"
+  if [ -z "$(list_display_nodes)" ]; then
+    echo "[DETECT] No DRM/framebuffer nodes were listed. Zygone remains the display path; switch continues only if zygone check passed."
+  fi
+  if [ -z "$(list_touch_nodes)" ]; then
+    echo "[DETECT] No touchscreen node was identified. The guest may show without touch; Volume Down / back-to-oneui / reboot still restore Android."
+  fi
+  if [ -z "$(list_voldown_nodes)" ]; then
+    echo "[DETECT] Volume Down was not found on /dev/input. Keep back-to-oneui and reboot as restore paths."
+  fi
+
   if [ "$_display" != "zygone" ]; then
-    echo "[ERR] Zygone is not ready (display: ${_display}). Refusing to switch; One UI was not touched."
+    echo "[ERR] Zygone is not ready (display: ${_display}). Refusing to switch; the Android UI was not touched."
     echo "[ERR] Run '${SELF_BIN} install runtime' and check '${ZYGONE_BIN} check'."
     append_zygone_log
     sync_log_to_sdcard "$_log_file"
@@ -1970,7 +2834,7 @@ daemon_switch() {
   # Remap before mounting proc/sys/dev and before Zygone takeover, so a
   # large PrismOS tree cannot hang the phone after One UI is already stopped.
   if ! prepare_guest_ids "$_rootfs" "$_distro"; then
-    echo "[ERR] Guest user remap did not finish. One UI was not stopped. Rerun the switch to continue."
+    echo "[ERR] Guest user remap did not finish. The Android UI was not stopped. Rerun the switch to continue."
     exit 1
   fi
   _guid="$(guest_uid_of "$_rootfs" "$_guser")"
@@ -1997,7 +2861,7 @@ daemon_switch() {
   bind_mount /proc "${_rootfs}/proc" 2>/dev/null || mount -t proc proc "${_rootfs}/proc"
   bind_mount /sys "${_rootfs}/sys" 2>/dev/null || mount -t sysfs sysfs "${_rootfs}/sys"
   if ! setup_guest_dev "$_rootfs" "$_guser"; then
-    echo "[ERR] Guest /dev is not usable. Not stopping One UI."
+    echo "[ERR] Guest /dev is not usable. Not stopping the Android UI."
     DAEMON_TOOK_OVER=0
     exit 1
   fi
@@ -2013,7 +2877,8 @@ daemon_switch() {
   # Run takeover synchronously. Without -n, Zygone starts no container: the
   # next desktop that connects gets the phone. A refusal returns 1 and must
   # abort, because the wayland socket already exists from 'zygone daemon'.
-  echo "[DISPLAY] Running zygone takeover (stops One UI)..."
+  echo "[DISPLAY] Running zygone takeover (stops the Android UI)..."
+  samsung_wake_touch
   if ! "$ZYGONE_BIN" takeover 2>&1; then
     echo "[ERR] zygone takeover was refused or failed. Not starting the guest."
     exit 1
@@ -2021,6 +2886,11 @@ daemon_switch() {
   if [ ! -S "${ZYGONE_GUEST}/wayland-0" ]; then
     echo "[ERR] Zygone Wayland socket missing at ${ZYGONE_GUEST}/wayland-0 after takeover."
     exit 1
+  fi
+  if android_ui_running; then
+    echo "[DISPLAY] Zygone takeover returned, but the Android UI still looks running."
+    stop_android_ui_generic
+    sleep 1
   fi
   chmod 777 "$ZYGONE_GUEST" 2>/dev/null || true
   chmod 666 "${ZYGONE_GUEST}/wayland-0" 2>/dev/null || true
@@ -2107,6 +2977,9 @@ EOF
 
   ( trap - EXIT; watch_android_return "$_rootfs" ) &
   DAEMON_WATCH_PID=$!
+  ( trap - EXIT; watch_voldown_escape ) &
+  HWKEY_PID=$!
+  echo "$HWKEY_PID" > "${STATE_DIR}/hwkey.pid" 2>/dev/null || true
   (
     trap - EXIT
     while sleep 5; do
@@ -2140,10 +3013,17 @@ cmd_switch() {
   esac
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] Would detach switcher daemon, log diagnostics, shut down One UI via Zygone takeover, and launch real ${_distro} Phosh GUI."
+    info "[DRY-RUN] Would detach switcher daemon, log diagnostics, shut down the Android UI via Zygone takeover, and launch real ${_distro} Phosh GUI."
     return 0
   fi
 
+  detect_host
+  if ! check_android_version; then
+    return 1
+  fi
+  if ! rootfs_available_for_arch; then
+    return 1
+  fi
   if ! is_distro_installed "$_distro"; then
     err "${_distro} is not installed yet. Run: oneui-switcher install ${_distro}"
     return 1
@@ -2156,7 +3036,7 @@ cmd_switch() {
     _display="$(detect_display_backend)"
   fi
   if [ "$_display" != "zygone" ]; then
-    err "Zygone check did not pass (display: ${_display}). Refusing to switch so One UI is not left stopped."
+    err "Zygone check did not pass (display: ${_display}). Refusing to switch so the Android UI is not left stopped."
     err "Run: ${ZYGONE_BIN} check"
     return 1
   fi
@@ -2176,7 +3056,7 @@ cmd_switch() {
         unmount_guest "${ROOTFS_DIR}/prismos" 2>/dev/null || true
         rm -f "${STATE_DIR}/daemon.pid" "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
       else
-        err "A switch is already running (pid ${_oldpid}). Return to One UI first."
+        err "A switch is already running (pid ${_oldpid}). Return to the Android UI first."
         return 1
       fi
     else
@@ -2190,11 +3070,11 @@ cmd_switch() {
   touch "$_log_file"
 
   info "Switching to ${_distro}..."
-  info "One UI will shut down in ~2 seconds. Your terminal will close — this is expected."
-  info "Return to One UI anytime:"
-  info "  - Hold Volume Down for 5 seconds (Zygone)"
+  info "The Android UI (${HOST_SKIN}) will shut down in ~2 seconds. Your terminal will close — this is expected."
+  info "Return to Android anytime:"
+  info "  - Hold Volume Down for 5 seconds"
   info "  - OR run 'back-to-oneui' inside the guest terminal"
-  info "  - OR reboot the phone (always boots back to One UI)"
+  info "  - OR reboot the phone (always boots back to Android)"
   info "Diagnostic log will be saved to: ${MEDIA_LOG_DIR}/switch-${_distro}-${_ts}.log"
   sleep 2
 
@@ -2216,7 +3096,7 @@ cmd_switch() {
 cmd_back() {
   local _dpid _w
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] Would stop guest Phosh, unmount guest rootfs, stop Zygone takeover, and restore One UI."
+    info "[DRY-RUN] Would stop guest Phosh, unmount guest rootfs, stop Zygone takeover, and restore the Android UI."
     return 0
   fi
   touch "${STATE_DIR}/return-requested" 2>/dev/null || true
@@ -2231,7 +3111,7 @@ cmd_back() {
     done
   fi
   restore_oneui
-  ok "One UI restore triggered."
+  ok "Android UI restore triggered."
 }
 
 cmd_status() {
@@ -2244,26 +3124,32 @@ cmd_status() {
   _prism_st="Not installed"
   is_distro_installed nura && _nura_st="Installed ($(du -sh "${ROOTFS_DIR}/nura" 2>/dev/null | awk '{print $1}'))"
   is_distro_installed prismos && _prism_st="Installed ($(du -sh "${ROOTFS_DIR}/prismos" 2>/dev/null | awk '{print $1}'))"
-  _active="One UI (host)"
+  detect_host
+  _active="Android UI (host)"
   if [ -f "${STATE_DIR}/active" ]; then
     _active="$(cat "${STATE_DIR}/active")"
   fi
 
   printf '%s=== One UI Linux Switcher v%s experimental Status ===%s\n' "$C_BOLD" "$VERSION" "$C_RESET"
-  printf '  Architecture : %s\n' "$_arch"
+  printf '  Architecture : %s (%s)\n' "$_arch" "${HOST_ARCH_FAMILY:-unknown}"
   printf '  Kernel       : %s\n' "$_kern"
+  printf '  Android      : %s (SDK %s)\n' "${HOST_ANDROID_REL:-unknown}" "${HOST_ANDROID_SDK:-unknown}"
+  printf '  Device       : %s %s (%s)\n' "${HOST_MANUFACTURER:-unknown}" "${HOST_MODEL:-unknown}" "${HOST_DEVICE:-unknown}"
+  printf '  UI skin      : %s\n' "${HOST_SKIN:-unknown}"
+  printf '  Root manager : %s\n' "${HOST_ROOT_MANAGER:-unknown}"
+  printf '  BusyBox      : %s\n' "${HOST_BUSYBOX:-not found}"
+  printf '  Wi-Fi iface  : %s\n' "${HOST_WIFI_IFACE:-not detected}"
+  printf '  Storage      : %s\n' "${MEDIA_ROOT:-unknown}"
   printf '  Active OS    : %s\n' "$_active"
   printf '  Runtime      : %s\n' "$_rt"
   printf '  Display Path : %s\n' "$_disp"
   printf '  Nura 26.12   : %s\n' "$_nura_st"
   printf '  PrismOS 0.4.2: %s\n' "$_prism_st"
   printf '  Logs (data)  : %s\n' "$DATA_LOG_DIR"
-  printf '  Logs (One UI): %s\n' "$MEDIA_LOG_DIR"
-  printf '  Display Devs : '
-  _devs=""
-  for _dev in /dev/fb* /dev/graphics/fb* /dev/dri/*; do [ -e "$_dev" ] && _devs="$_devs $_dev"; done
-  printf '%s' "${_devs:- (none)}"
-  printf '\n'
+  printf '  Logs (shared): %s\n' "$MEDIA_LOG_DIR"
+  printf '  Display Devs : %s\n' "$(list_display_nodes)"
+  printf '  Touch Devs   : %s\n' "$(list_touch_nodes)"
+  printf '  Vol-Down Devs: %s\n' "$(list_voldown_nodes | tr '\n' ' ')"
 }
 
 get_logs_bytes() {
@@ -2319,7 +3205,7 @@ cmd_clear_logs() {
   fi
 
   printf 'Switcher logs found: %s file(s), totaling %s\n' "$_cnt" "$_human"
-  printf 'Locations (switcher logs ONLY — One UI logs are never touched):\n'
+  printf 'Locations (switcher logs ONLY — Android system logs are never touched):\n'
   printf '  - %s/switch-*.log\n' "$DATA_LOG_DIR"
   printf '  - %s/switch-*.log\n' "$MEDIA_LOG_DIR"
 
@@ -2378,7 +3264,7 @@ cmd_logs() {
       ;;
     list|*)
       printf '%s=== Switcher Diagnostic Logs ===%s\n' "$C_BOLD" "$C_RESET"
-      printf 'One UI accessible folder: %s\n\n' "$MEDIA_LOG_DIR"
+      printf 'Shared storage log folder: %s\n\n' "$MEDIA_LOG_DIR"
       _found=0
       for _f in "$DATA_LOG_DIR"/switch-*.log; do
         if [ -f "$_f" ]; then
@@ -2419,7 +3305,7 @@ cmd_remove() {
       fi
       if [ -x "$ZYGONE_BIN" ]; then "$ZYGONE_BIN" stop 2>/dev/null || true; fi
       rm -rf "$BASE_DIR" "$ZYGONE_DIR" /data/local/bin/oneui-switcher "${TERMUX_BIN}/oneui-switcher"
-      ok "Uninstalled One UI Linux Switcher and all guest rootfses. One UI was never modified."
+      ok "Uninstalled One UI Linux Switcher and all guest rootfses. Android system partitions were never modified."
       ;;
     *)
       err "Usage: oneui-switcher remove <nura|prismos|all>"
@@ -2431,11 +3317,13 @@ cmd_remove() {
 draw_cui() {
   local _arch _kern _rt _disp _model _nura_badge _prism_badge _log_cnt _log_sz _choice
   while true; do
+    detect_host
     _arch="$(uname -m 2>/dev/null || echo unknown)"
     _kern="$(uname -r 2>/dev/null || echo unknown)"
     _rt="$(detect_runtime)"
     _disp="$(detect_display_backend)"
-    _model="$(getprop ro.product.model 2>/dev/null || hostname 2>/dev/null || echo Device)"
+    _model="$(prop ro.product.model)"
+    [ -n "$_model" ] || _model="$(hostname 2>/dev/null || echo Device)"
     _nura_badge="${C_RED}NOT INSTALLED${C_RESET}"
     _prism_badge="${C_RED}NOT INSTALLED${C_RESET}"
     is_distro_installed nura && _nura_badge="${C_GREEN}INSTALLED${C_RESET}"
@@ -2450,13 +3338,14 @@ draw_cui() {
     printf '  Device  : %s (%s, kernel %s)\n' "$_model" "$_arch" "$_kern"
     printf '  Runtime : %s   |   Display: %s\n' "$_rt" "$_disp"
     printf '  Nura    : %s   |   PrismOS: %s\n' "$_nura_badge" "$_prism_badge"
-    printf '  Logs    : %s file(s), %s (in /data/media/0/Download/oneui-switcher-logs)\n' "$_log_cnt" "$_log_sz"
+    printf '  Logs    : %s file(s), %s (in %s)\n' "$_log_cnt" "$_log_sz" "$MEDIA_LOG_DIR"
+    printf '  Root    : %s   |   Skin: %s\n' "${HOST_ROOT_MANAGER:-unknown}" "${HOST_SKIN:-unknown}"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
     printf '  %s1)%s Install Nura v26.12         (Alpine/systemd + Phosh, 816 MB)\n' "$C_BOLD" "$C_RESET"
     printf '  %s2)%s Install PrismOS 0.4.2       (Debian 13 + Phosh, 279 MB)\n' "$C_BOLD" "$C_RESET"
-    printf '  %s3)%s Switch to Nura v26.12       (Shuts down One UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
-    printf '  %s4)%s Switch to PrismOS 0.4.2     (Shuts down One UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
-    printf '  %s5)%s Return to One UI            (back)\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s3)%s Switch to Nura v26.12       (Shuts down Android UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s4)%s Switch to PrismOS 0.4.2     (Shuts down Android UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s5)%s Return to Android           (back)\n' "$C_YELLOW" "$C_RESET"
     printf '  %s6)%s System Status & Checks      (status)\n' "$C_BOLD" "$C_RESET"
     printf '  %s7)%s View Switcher Logs          (logs)\n' "$C_BOLD" "$C_RESET"
     printf '  %s8)%s Clear Switcher Logs         (clear-logs, frees storage)\n' "$C_BOLD" "$C_RESET"
@@ -2505,13 +3394,14 @@ draw_cui() {
 
 show_help() {
   cat <<EOF
-One UI Linux Switcher v${VERSION} experimental — Switch rooted ARM64 Android between One UI, Nura 26.12, and PrismOS 0.4.2
+One UI Linux Switcher v${VERSION} experimental — Switch rooted Android between the stock UI, Nura 26.12, and PrismOS 0.4.2
+Root is required. This tool never flashes the phone.
 
 Usage:
   oneui-switcher                       Launch interactive full-screen CUI menu
   oneui-switcher install [nura|prismos|runtime|all]
-  oneui-switcher switch <nura|prismos> Shut down One UI and launch real Phosh GUI
-  oneui-switcher back                  Stop guest and restore One UI
+  oneui-switcher switch <nura|prismos> Shut down the Android UI and launch real Phosh GUI
+  oneui-switcher back                  Stop guest and restore the Android UI
   oneui-switcher status                Show device, runtime, display, and distro status
   oneui-switcher logs [list|latest|clear]
   oneui-switcher clear-logs [-y]       Delete switcher logs (asks confirmation first)
@@ -2549,6 +3439,8 @@ fi
 
 check_arch
 check_root
+detect_host
+print_detect_summary
 self_install
 
 case "$CMD" in
