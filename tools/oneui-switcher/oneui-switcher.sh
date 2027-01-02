@@ -1,7 +1,9 @@
 #!/bin/sh
-# One UI Linux Switcher (Nura 26.12 & PrismOS 0.4.2) — 0.3.0 experimental
-# Runs real upstream Phosh GUI on rooted Android phones, shutting down the
+# One UI Linux Switcher — 0.4.0 experimental
+# Runs real upstream Linux guests on rooted Android phones, shutting down the
 # Android UI on switch and restoring it reliably on return. Never flashes.
+# Guests: Nura 26.12 Phosh (current postmarketOS), PrismOS 0.4.2 Phosh,
+# Ubuntu Touch 24.04 Lomiri, and Debian 13 Phosh.
 #
 # Install & launch (Termux's curl downloads; the root shell runs it):
 #   curl -fsSL https://raw.githubusercontent.com/rawanaljarazi-create/PrismOS/main/tools/oneui-switcher/oneui-switcher.sh | su -c sh
@@ -22,7 +24,7 @@ set -u
 PATH="/system/bin:/system/xbin:/system_ext/bin:/vendor/bin:/odm/bin:/product/bin:${PATH:-}:/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:/data/data/com.termux/files/usr/bin"
 export PATH
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 REPO_SLUG="rawanaljarazi-create/PrismOS"
 REPO_BRANCH="main"
 SCRIPT_REL="tools/oneui-switcher/oneui-switcher.sh"
@@ -51,6 +53,30 @@ ZYGONE_ZIP="zygone-v1.6.0-22575f1.zip"
 ZYGONE_URL="https://github.com/ravindu644/zygone/releases/download/v1.6.0/${ZYGONE_ZIP}"
 ZYGONE_SHA256="2e378bd1aa5526ca259f58de1f51f471aab52b538f4a96df9500cba9e7b5c32d"
 
+# Official Ubuntu Touch 24.04.2 LTS android9plus ARM64 rootfs from the
+# UBports system-image stable channel (FP4 index version 4, shared across
+# android9plus devices). Pool objects are content-addressed.
+UT_TARBALL="ubuntu-touch-24.04.2-android9plus-arm64-rootfs.tar.xz"
+UT_POOL="rootfs-e55afe7d9175080db4c0422876f2a9478592bc1205541bf8853a4a6ae0797469.tar.xz"
+UT_URL="https://system-image.ubports.com/pool/${UT_POOL}"
+UT_SHA256="78c2886e373f30d4e71acba7265d14a7e1bea9987628220f32604d2b32e8b4db"
+UT_USER="phablet"
+UT_UID="32011"
+
+# Official Debian 13 (trixie) ARM64 minbase from debuerreotype /
+# docker-debian-artifacts. Phosh is installed from Debian apt after extract.
+DEBIAN_TARBALL="debian-13-trixie-arm64-rootfs.tar.gz"
+DEBIAN_URL="https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/dist-arm64v8/trixie/oci/blobs/rootfs.tar.gz"
+DEBIAN_SHA256="9eeb2fc611872e0b9548f57d45db97ff33c103cc7aa489d2a5e9ff497a7a23c0"
+DEBIAN_USER="debian"
+DEBIAN_UID="1000"
+
+# Distros that can be installed and switched. `install all` stays on the
+# original Nura + PrismOS set so existing users do not download the larger
+# Ubuntu Touch and Debian images unless they ask for them.
+KNOWN_DISTROS="nura prismos ubuntu-touch debian"
+INSTALL_ALL_DISTROS="nura prismos"
+
 
 # Directories (strictly on /data and shared storage — never touches Android system partitions)
 BASE_DIR="/data/local/oneui-switcher"
@@ -74,6 +100,8 @@ GUEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ANDROID_INET_GID=3003
 ANDROID_NET_RAW_GID=3004
 NURA_SAFE_UID=61000
+GUEST_SAFE_UID=61000
+NETD_BYPASS_PREF=31999
 
 DRY_RUN=0
 ASSUME_YES=0
@@ -600,11 +628,11 @@ check_android_version() {
 }
 
 rootfs_available_for_arch() {
-  # Current published Nura and PrismOS tarballs are ARM64 only.
+  # Current published guest tarballs are ARM64 only.
   case "$HOST_ARCH_FAMILY" in
     arm64) return 0 ;;
     armhf)
-      err "No armhf/armv7 rootfs is published for Nura 26.12 or PrismOS 0.4.2."
+      err "No armhf/armv7 rootfs is published for the current guest images."
       err "This 32-bit userspace (${HOST_UNAME}) cannot run the ARM64 guest images."
       err "The Android UI was not touched."
       return 1
@@ -612,6 +640,77 @@ rootfs_available_for_arch() {
     *)
       err "No guest rootfs is available for architecture ${HOST_UNAME}."
       return 1
+      ;;
+  esac
+}
+
+normalize_distro() {
+  case "$1" in
+    nura|postmarketos|pmos|postmarket) printf '%s\n' nura ;;
+    prismos|prism) printf '%s\n' prismos ;;
+    ubuntu-touch|ubuntutouch|ubuntu|ut|lomiri) printf '%s\n' ubuntu-touch ;;
+    debian) printf '%s\n' debian ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+is_known_distro() {
+  case " $(normalize_distro "$1") " in
+    " nura "|" prismos "|" ubuntu-touch "|" debian ") return 0 ;;
+  esac
+  return 1
+}
+
+distro_user() {
+  case "$(normalize_distro "$1")" in
+    nura) printf '%s\n' "$NURA_USER" ;;
+    prismos) printf '%s\n' "$PRISM_USER" ;;
+    ubuntu-touch) printf '%s\n' "$UT_USER" ;;
+    debian) printf '%s\n' "$DEBIAN_USER" ;;
+    *) printf '%s\n' "" ;;
+  esac
+}
+
+distro_uid() {
+  case "$(normalize_distro "$1")" in
+    nura) printf '%s\n' "$NURA_UID" ;;
+    prismos) printf '%s\n' "${PRISM_UID:-1000}" ;;
+    ubuntu-touch) printf '%s\n' "$UT_UID" ;;
+    debian) printf '%s\n' "$DEBIAN_UID" ;;
+    *) printf '%s\n' "" ;;
+  esac
+}
+
+distro_label() {
+  case "$(normalize_distro "$1")" in
+    nura) printf '%s\n' "Nura v26.12 (postmarketOS, ARM64 Phosh)" ;;
+    prismos) printf '%s\n' "PrismOS 0.4.2 (Debian 13 ARM64 Phosh)" ;;
+    ubuntu-touch) printf '%s\n' "Ubuntu Touch 24.04.2 (ARM64 Lomiri)" ;;
+    debian) printf '%s\n' "Debian 13 (ARM64 Phosh)" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+distro_session() {
+  case "$(normalize_distro "$1")" in
+    ubuntu-touch) printf '%s\n' lomiri ;;
+    *) printf '%s\n' phosh ;;
+  esac
+}
+
+foreach_rootfs() {
+  # Call $1 with each existing guest rootfs path. Remaining args are unused.
+  local _d
+  for _d in $KNOWN_DISTROS; do
+    [ -d "${ROOTFS_DIR}/${_d}" ] || continue
+    "$1" "${ROOTFS_DIR}/${_d}"
+  done
+}
+
+note_postmarketos_alias() {
+  case "$1" in
+    postmarketos|pmos|postmarket)
+      info "postmarketOS was renamed to Nura. Using the Nura 26.12 Phosh guest."
       ;;
   esac
 }
@@ -647,6 +746,21 @@ EOF
 exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch prismos'
 EOF
 
+  cat > "${TERMUX_BIN}/ubuntu-touch" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch ubuntu-touch'
+EOF
+
+  cat > "${TERMUX_BIN}/debian" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch debian'
+EOF
+
+  cat > "${TERMUX_BIN}/postmarketos" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+exec su -c '/data/local/oneui-switcher/bin/oneui-switcher switch nura'
+EOF
+
   cat > "${TERMUX_BIN}/switcher" <<'EOF'
 #!/data/data/com.termux/files/usr/bin/sh
 if [ "$#" -eq 0 ]; then
@@ -664,7 +778,7 @@ EOF
   rm -f "${TERMUX_BIN}/oneui-switcher"
   cp "${TERMUX_BIN}/switcher" "${TERMUX_BIN}/oneui-switcher"
 
-  for _f in nura prism switcher oneui-switcher; do
+  for _f in nura prism ubuntu-touch debian postmarketos switcher oneui-switcher; do
     chmod 755 "${TERMUX_BIN}/${_f}" 2>/dev/null || true
     if [ -n "$_towner" ]; then
       chown "$_towner" "${TERMUX_BIN}/${_f}" 2>/dev/null || true
@@ -723,6 +837,7 @@ self_install() {
     mkdir -p /data/local/bin 2>/dev/null || true
     ln -sf "$SELF_BIN" /data/local/bin/oneui-switcher 2>/dev/null || true
     install_termux_shortcuts
+    migrate_installed_guests
   fi
 }
 
@@ -880,6 +995,16 @@ mirror_urls_for() {
       printf '%s\n' "https://github.com/ravindu644/zygone/releases/download/v1.6.0/${_file}"
       printf '%s\n' "https://github.com/ravindu644/zygone/raw/main/${_file}"
       ;;
+    debian)
+      printf '%s\n' "$DEBIAN_URL"
+      printf '%s\n' "https://github.com/debuerreotype/docker-debian-artifacts/raw/dist-arm64v8/trixie/oci/blobs/rootfs.tar.gz"
+      printf '%s\n' "https://cdn.jsdelivr.net/gh/debuerreotype/docker-debian-artifacts@dist-arm64v8/trixie/oci/blobs/rootfs.tar.gz"
+      printf '%s\n' "https://doi-janky.infosiftr.net/job/tianon/job/debuerreotype/job/arm64v8/lastSuccessfulBuild/artifact/trixie/oci/blobs/rootfs.tar.gz"
+      ;;
+    ubuntutouch)
+      printf '%s\n' "$UT_URL"
+      printf '%s\n' "https://system-image.ubports.com/pool/${UT_POOL}"
+      ;;
   esac
 }
 
@@ -973,9 +1098,24 @@ detect_display_backend() {
 }
 
 is_distro_installed() {
-  local _d
-  _d="$1"
-  [ -d "${ROOTFS_DIR}/${_d}/usr/bin" ] && [ -x "${ROOTFS_DIR}/${_d}/usr/bin/phoc" ]
+  local _d _rf
+  _d="$(normalize_distro "$1")"
+  _rf="${ROOTFS_DIR}/${_d}"
+  [ -d "${_rf}/usr/bin" ] || [ -d "${_rf}/usr/sbin" ] || return 1
+  case "$_d" in
+    ubuntu-touch)
+      [ -x "${_rf}/usr/bin/lomiri" ] && [ -x "${_rf}/usr/sbin/lomiri-system-compositor" ]
+      ;;
+    debian)
+      [ -x "${_rf}/usr/bin/phoc" ] && [ -f "${_rf}/var/lib/oneui-switcher-debian-ready" ]
+      ;;
+    nura|prismos)
+      [ -x "${_rf}/usr/bin/phoc" ]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 install_zygone() {
@@ -1120,12 +1260,10 @@ prepare_guest_ids() {
   # The PrismOS tarball also stores the whole tree as uid/gid 1000.
   # Move the guest user to a free high uid (61000+) so it does not share an
   # Android identity. Safe to rerun after an interrupted remap.
-  _rf="$1"; _d="$2"
-  case "$_d" in
-    nura) _user="$NURA_USER"; _old="$NURA_UID" ;;
-    prismos) _user="$PRISM_USER"; _old="${PRISM_UID:-1000}" ;;
-    *) return 0 ;;
-  esac
+  _rf="$1"; _d="$(normalize_distro "$2")"
+  _user="$(distro_user "$_d")"
+  _old="$(distro_uid "$_d")"
+  [ -n "$_user" ] && [ -n "$_old" ] || return 0
   _cur="$(guest_uid_of "$_rf" "$_user")"
   [ -n "$_cur" ] || return 0
   _stamp="${_rf}/var/lib/oneui-switcher-remap"
@@ -1175,7 +1313,7 @@ prepare_guest_ids() {
     info "Nura uid ${_old} is not used by an Android app; keeping it."
     return 0
   fi
-  _new="$NURA_SAFE_UID"
+  _new="$GUEST_SAFE_UID"
   _tries=0
   while android_uid_taken "$_new" || grep -q ":x:${_new}:" "${_rf}/etc/passwd" 2>/dev/null || grep -q ":x:${_new}:" "${_rf}/etc/group" 2>/dev/null; do
     _new=$(( _new + 1 ))
@@ -1248,7 +1386,10 @@ configure_guest_permissions() {
   _rf="$1"; _guser="$2"
   [ -n "$_guser" ] || return 0
 
-  for _grp in bluetooth netdev plugdev; do
+  if ! awk -F: '$1 == "netdev" { f = 1 } END { exit !f }' "${_rf}/etc/group" 2>/dev/null; then
+    printf 'netdev:x:3005:%s\n' "$_guser" >> "${_rf}/etc/group"
+  fi
+  for _grp in bluetooth netdev plugdev radio network; do
     add_existing_group_member "${_rf}/etc/group" "$_grp" "$_guser"
   done
   _in="$(awk -F: -v u="$_guser" '$4 == u || index("," $4 ",", "," u ",") { printf "%s ", $1 }' "${_rf}/etc/group" 2>/dev/null)"
@@ -1276,7 +1417,8 @@ polkit.addRule(function(action, subject) {
         id.indexOf("org.freedesktop.upower.") == 0 ||
         id.indexOf("org.bluez.") == 0 ||
         id.indexOf("org.freedesktop.GeoClue2.") == 0 ||
-        id.indexOf("net.hadess.SensorProxy.") == 0) {
+        id.indexOf("net.hadess.SensorProxy.") == 0 ||
+        id.indexOf("org.ofono.") == 0) {
         return polkit.Result.YES;
     }
     return;
@@ -1320,20 +1462,44 @@ EOF
 }
 
 install_guest_helpers() {
-  local _rootfs _guser
+  local _rootfs _guser _home
   _rootfs="$1"
   _guser="${2:-}"
-  mkdir -p "${_rootfs}/usr/local/bin" "${_rootfs}/etc/phosh"
-  cat > "${_rootfs}/usr/local/bin/back-to-oneui" <<'EOF'
+  mkdir -p "${_rootfs}/usr/local/bin" "${_rootfs}/etc/phosh" \
+           "${_rootfs}/usr/share/applications"
+  cat > "${_rootfs}/usr/local/bin/back-to-android" <<'EOF'
 #!/bin/sh
 echo "Returning to Android..."
 touch /run/oneui-switcher-return 2>/dev/null || true
 pkill -TERM phosh 2>/dev/null || true
 pkill -TERM phoc 2>/dev/null || true
+pkill -TERM lomiri 2>/dev/null || true
+pkill -TERM lomiri-system-compositor 2>/dev/null || true
 exit 0
 EOF
-chmod 755 "${_rootfs}/usr/local/bin/back-to-oneui"
-ln -sf /usr/local/bin/back-to-oneui "${_rootfs}/usr/local/bin/oneui-back"
+  chmod 755 "${_rootfs}/usr/local/bin/back-to-android"
+  ln -sf /usr/local/bin/back-to-android "${_rootfs}/usr/local/bin/android-back"
+  ln -sf /usr/local/bin/back-to-android "${_rootfs}/usr/local/bin/back-to-oneui"
+  ln -sf /usr/local/bin/back-to-android "${_rootfs}/usr/local/bin/oneui-back"
+  cat > "${_rootfs}/usr/share/applications/back-to-android.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Back to Android
+Comment=Stop the Linux guest and restore the Android UI
+Exec=/usr/local/bin/back-to-android
+Icon=system-shutdown
+Terminal=false
+Categories=System;
+EOF
+  chmod 644 "${_rootfs}/usr/share/applications/back-to-android.desktop"
+  if [ -n "$_guser" ]; then
+    _home="$(awk -F: -v u="$_guser" '$1 == u { print $6; exit }' "${_rootfs}/etc/passwd" 2>/dev/null)"
+    if [ -n "$_home" ]; then
+      mkdir -p "${_rootfs}${_home}/.local/share/applications"
+      cp "${_rootfs}/usr/share/applications/back-to-android.desktop" \
+        "${_rootfs}${_home}/.local/share/applications/back-to-android.desktop" 2>/dev/null || true
+    fi
+  fi
 
 # Android only allows network sockets to aid_inet (3003) / aid_net_raw (3004).
 if [ -n "$_guser" ]; then
@@ -1387,11 +1553,7 @@ recover_stray_rootfs() {
     fi
     if mv "$_cand" "$_dest"; then
       prepare_guest_ids "$_dest" "$_kind"
-      if [ "$_kind" = "nura" ]; then
-        install_guest_helpers "$_dest" "$NURA_USER"
-      else
-        install_guest_helpers "$_dest" "$PRISM_USER"
-      fi
+      install_guest_helpers "$_dest" "$(distro_user "$_kind")"
       ok "Recovered ${_kind} at ${_dest}"
     else
       warn "Could not move stray ${_kind} rootfs."
@@ -1403,22 +1565,115 @@ recover_stray_rootfs() {
   fi
 }
 
+flatten_ut_rootfs() {
+  local _to _item _stage
+  # UBports system-image tarballs unpack as system/. That tree also contains
+  # an Android /system mountpoint, so rename first and then move children up.
+  _to="$1"
+  [ -d "${_to}/system/usr" ] || return 0
+  [ -d "${_to}/usr" ] && return 0
+  info "Flattening Ubuntu Touch system-image layout..."
+  _stage="${_to}/.ut-image"
+  rm -rf "$_stage"
+  mv "${_to}/system" "$_stage" || return 1
+  for _item in "$_stage"/.* "$_stage"/*; do
+    [ -e "$_item" ] || [ -L "$_item" ] || continue
+    case "$(basename "$_item")" in
+      .|..) continue ;;
+    esac
+    mv "$_item" "$_to/" || return 1
+  done
+  rmdir "$_stage" 2>/dev/null || rm -rf "$_stage"
+}
+
+ensure_guest_account() {
+  local _rf _d _user _uid _home
+  _rf="$1"; _d="$2"
+  _user="$(distro_user "$_d")"
+  _uid="$(distro_uid "$_d")"
+  [ -n "$_user" ] || return 0
+  if grep -q "^${_user}:" "${_rf}/etc/passwd" 2>/dev/null; then
+    return 0
+  fi
+  info "Creating guest user '${_user}' (uid ${_uid})..."
+  _home="/home/${_user}"
+  mkdir -p "${_rf}${_home}"
+  if ! grep -q "^${_user}:" "${_rf}/etc/group" 2>/dev/null; then
+    printf '%s:x:%s:\n' "$_user" "$_uid" >> "${_rf}/etc/group"
+  fi
+  printf '%s:x:%s:%s::%s:/bin/bash\n' "$_user" "$_uid" "$_uid" "$_home" >> "${_rf}/etc/passwd"
+  if [ -f "${_rf}/etc/shadow" ] && ! grep -q "^${_user}:" "${_rf}/etc/shadow" 2>/dev/null; then
+    printf '%s:*:19000:0:99999:7:::\n' "$_user" >> "${_rf}/etc/shadow"
+  fi
+  chown "${_uid}:${_uid}" "${_rf}${_home}" 2>/dev/null || true
+}
+
+set_guest_password() {
+  local _rf _user _pass
+  _rf="$1"; _user="$2"; _pass="$3"
+  [ -x "${_rf}/usr/sbin/chpasswd" ] || [ -x "${_rf}/usr/bin/chpasswd" ] || return 0
+  chroot "$_rf" /usr/bin/env -i PATH="$GUEST_PATH" /bin/sh -c "echo '${_user}:${_pass}' | chpasswd" 2>/dev/null || true
+}
+
+provision_debian_guest() {
+  local _rf _to
+  # Official Debian minbase has apt but no Phosh. Install the real Debian
+  # Phosh stack while Android networking is still up.
+  _rf="$1"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "[DRY-RUN] Would apt-install Phosh and NetworkManager into the Debian guest."
+    return 0
+  fi
+  if [ -x "${_rf}/usr/bin/phoc" ] && [ -f "${_rf}/var/lib/oneui-switcher-debian-ready" ]; then
+    return 0
+  fi
+  info "Installing Debian Phosh, NetworkManager, and modem packages (this can take several minutes)..."
+  mkdir -p "${_rf}/proc" "${_rf}/sys" "${_rf}/dev" "${_rf}/etc/apt"
+  if [ ! -s "${_rf}/etc/resolv.conf" ]; then
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rf}/etc/resolv.conf"
+  fi
+  bind_mount /proc "${_rf}/proc" 2>/dev/null || mount -t proc proc "${_rf}/proc" 2>/dev/null || true
+  bind_mount /sys "${_rf}/sys" 2>/dev/null || true
+  _to=""
+  if command -v timeout >/dev/null 2>&1; then _to="timeout 1200"; fi
+  if $_to chroot "$_rf" /usr/bin/env -i PATH="$GUEST_PATH" HOME=/root DEBIAN_FRONTEND=noninteractive \
+      /bin/sh -c 'apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update -qq && apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y --no-install-recommends phosh phoc squeekboard network-manager wpasupplicant modemmanager dbus-user-session polkitd pkexec udev upower bluez geoclue-2.0 iio-sensor-proxy ca-certificates sudo libnss-systemd'; then
+    mkdir -p "${_rf}/var/lib"
+    touch "${_rf}/var/lib/oneui-switcher-debian-ready"
+    ok "Debian Phosh packages installed."
+  else
+    umount "${_rf}/proc" 2>/dev/null || true
+    umount "${_rf}/sys" 2>/dev/null || true
+    err "Could not install Debian Phosh packages. Check network access and free space, then rerun: oneui-switcher install debian"
+    return 1
+  fi
+  umount "${_rf}/proc" 2>/dev/null || true
+  umount "${_rf}/sys" 2>/dev/null || true
+  return 0
+}
+
+migrate_installed_guests() {
+  local _d _rf _user
+  # Refresh switch-back helpers and network groups on already installed
+  # guests so existing phones pick up Back to Android without a redownload.
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  for _d in $KNOWN_DISTROS; do
+    _rf="${ROOTFS_DIR}/${_d}"
+    [ -d "${_rf}/usr" ] || continue
+    _user="$(distro_user "$_d")"
+    if [ -n "$_user" ] && grep -q "^${_user}:" "${_rf}/etc/passwd" 2>/dev/null; then
+      install_guest_helpers "$_rf" "$_user"
+      configure_guest_permissions "$_rf" "$_user"
+    elif [ -x "${_rf}/usr/bin/phoc" ] || [ -x "${_rf}/usr/bin/lomiri" ]; then
+      install_guest_helpers "$_rf" "$_user"
+    fi
+  done
+}
+
 install_distro() {
-  local _d _label _url _file _sha _dest
-  _d="$1"
-  case "$_d" in
-    nura)
-      _label="Nura v26.12 (ARM64 Phosh)"
-      _url="$NURA_URL"
-      _file="${CACHE_DIR}/${NURA_TARBALL}"
-      _sha="$NURA_SHA256"
-      ;;
-    prismos)
-      _label="PrismOS 0.4.2 (Debian 13 ARM64 Phosh)"
-      _url="$PRISM_URL"
-      _file="${CACHE_DIR}/${PRISM_TARBALL}"
-      _sha="$PRISM_SHA256"
-      ;;
+  local _raw _d _label _url _file _sha _dest _kind
+  _raw="$1"
+  case "$_raw" in
     runtime)
       detect_host
       install_zygone
@@ -1433,13 +1688,44 @@ install_distro() {
       install_zygone
       install_distro nura
       install_distro prismos
+      info "install all keeps the original Nura + PrismOS set. Install Ubuntu Touch or Debian separately."
       return 0
       ;;
+  esac
+
+  note_postmarketos_alias "$_raw"
+  _d="$(normalize_distro "$_raw")"
+  case "$_d" in
+    nura)
+      _url="$NURA_URL"
+      _file="${CACHE_DIR}/${NURA_TARBALL}"
+      _sha="$NURA_SHA256"
+      _kind="release"
+      ;;
+    prismos)
+      _url="$PRISM_URL"
+      _file="${CACHE_DIR}/${PRISM_TARBALL}"
+      _sha="$PRISM_SHA256"
+      _kind="release"
+      ;;
+    ubuntu-touch)
+      _url="$UT_URL"
+      _file="${CACHE_DIR}/${UT_TARBALL}"
+      _sha="$UT_SHA256"
+      _kind="ubuntutouch"
+      ;;
+    debian)
+      _url="$DEBIAN_URL"
+      _file="${CACHE_DIR}/${DEBIAN_TARBALL}"
+      _sha="$DEBIAN_SHA256"
+      _kind="debian"
+      ;;
     *)
-      err "Unknown install target: $_d (use: nura, prismos, runtime, all)"
+      err "Unknown install target: $_raw (use: nura, prismos, ubuntu-touch, debian, postmarketos, runtime, all)"
       return 1
       ;;
   esac
+  _label="$(distro_label "$_d")"
 
   ensure_dirs
   detect_host
@@ -1451,9 +1737,10 @@ install_distro() {
   fi
 
   info "Installing $_label..."
-  download_verified "$_url" "$_file" "$_sha" release || return 1
+  download_verified "$_url" "$_file" "$_sha" "$_kind" || return 1
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[DRY-RUN] Would extract $_file into ${ROOTFS_DIR}/${_d}"
+    [ "$_d" = "debian" ] && info "[DRY-RUN] Would apt-install Phosh into the Debian guest."
     return 0
   fi
 
@@ -1465,10 +1752,24 @@ install_distro() {
     fi
   fi
   mkdir -p "$_dest"
-  info "Extracting rootfs to $_dest (this may take 1-2 minutes on flash storage)..."
+  info "Extracting rootfs to $_dest (this may take several minutes on flash storage)..."
   if ! extract_rootfs "$_file" "$_dest"; then
     err "Extraction failed for $_file (check free space on /data)."
     return 1
+  fi
+  if [ "$_d" = "ubuntu-touch" ]; then
+    flatten_ut_rootfs "$_dest" || return 1
+  fi
+  ensure_guest_account "$_dest" "$_d"
+  if [ "$_d" = "ubuntu-touch" ]; then
+    set_guest_password "$_dest" "$UT_USER" "phablet"
+  elif [ "$_d" = "debian" ]; then
+    set_guest_password "$_dest" "$DEBIAN_USER" "debian"
+  fi
+  if [ "$_d" = "debian" ]; then
+    if ! provision_debian_guest "$_dest"; then
+      return 1
+    fi
   fi
   if ! verify_extraction "$_d" "$_dest"; then
     return 1
@@ -1477,47 +1778,104 @@ install_distro() {
     err "Could not remap the ${_d} guest user. The rootfs was left in place so install can be retried."
     return 1
   fi
-  case "$_d" in
-    nura) install_guest_helpers "$_dest" "$NURA_USER" ;;
-    prismos) install_guest_helpers "$_dest" "$PRISM_USER" ;;
-  esac
+  install_guest_helpers "$_dest" "$(distro_user "$_d")"
+  configure_guest_permissions "$_dest" "$(distro_user "$_d")"
   rm -f "$_file"
   ok "$_label installed at $_dest"
 }
 
 
+xz_decompress_stdout() {
+  local _arc
+  _arc="$1"
+  if command -v xz >/dev/null 2>&1; then
+    xz -dc "$_arc"
+    return $?
+  fi
+  if [ -x "${TERMUX_BIN}/xz" ]; then
+    "${TERMUX_BIN}/xz" -dc "$_arc"
+    return $?
+  fi
+  if [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ]; then
+    "$HOST_BUSYBOX" xz -dc "$_arc" 2>/dev/null && return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import lzma,sys; sys.stdout.buffer.write(lzma.open(sys.argv[1]).read())' "$_arc"
+    return $?
+  fi
+  err "xz is required to extract this rootfs. Install xz (Termux: pkg install xz-utils)."
+  return 1
+}
+
 extract_rootfs() {
-  local _arc _to
+  local _arc _to _tar _flags
   # Preserve numeric ownership, permissions and setuid bits.
   # toybox tar (Android /system/bin/tar) keeps owner and mode when run as root,
   # but prefer GNU tar from Termux or busybox when present.
   _arc="$1"; _to="$2"
+  _tar="tar"
   if [ -x "${TERMUX_BIN}/tar" ] && "${TERMUX_BIN}/tar" --version 2>/dev/null | grep -q 'GNU tar'; then
     info "Extracting with Termux GNU tar..."
-    "${TERMUX_BIN}/tar" --numeric-owner -xzpf "$_arc" -C "$_to"
-    return $?
-  fi
-  if [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ] && "$HOST_BUSYBOX" tar --help 2>&1 | grep -q 'tar'; then
+    _tar="${TERMUX_BIN}/tar"
+  elif [ -n "${HOST_BUSYBOX:-}" ] && [ -x "$HOST_BUSYBOX" ] && "$HOST_BUSYBOX" tar --help 2>&1 | grep -q 'tar'; then
     info "Extracting with busybox tar (${HOST_BUSYBOX})..."
+    "$HOST_BUSYBOX" tar --help >/dev/null 2>&1
+    case "$_arc" in
+      *.xz|*.txz)
+        xz_decompress_stdout "$_arc" | "$HOST_BUSYBOX" tar -xpf - -C "$_to"
+        return $?
+        ;;
+    esac
     "$HOST_BUSYBOX" tar -xzpf "$_arc" -C "$_to"
     return $?
-  fi
-  if command -v busybox >/dev/null 2>&1 && busybox tar --help 2>&1 | grep -q 'tar'; then
+  elif command -v busybox >/dev/null 2>&1 && busybox tar --help 2>&1 | grep -q 'tar'; then
     info "Extracting with busybox tar..."
+    case "$_arc" in
+      *.xz|*.txz)
+        xz_decompress_stdout "$_arc" | busybox tar -xpf - -C "$_to"
+        return $?
+        ;;
+    esac
     busybox tar -xzpf "$_arc" -C "$_to"
     return $?
+  else
+    info "Extracting with $(command -v tar || echo tar)..."
   fi
-  info "Extracting with $(command -v tar || echo tar)..."
-  tar -xzpf "$_arc" -C "$_to" 2>/dev/null || tar -xzf "$_arc" -C "$_to"
+  case "$_arc" in
+    *.xz|*.txz)
+      if "$_tar" --numeric-owner -xJpf "$_arc" -C "$_to" 2>/dev/null; then
+        return 0
+      fi
+      xz_decompress_stdout "$_arc" | "$_tar" --numeric-owner -xpf - -C "$_to" 2>/dev/null \
+        || xz_decompress_stdout "$_arc" | tar -xpf - -C "$_to"
+      return $?
+      ;;
+    *)
+      "$_tar" --numeric-owner -xzpf "$_arc" -C "$_to" 2>/dev/null \
+        || tar -xzpf "$_arc" -C "$_to" 2>/dev/null \
+        || tar -xzf "$_arc" -C "$_to"
+      return $?
+      ;;
+  esac
 }
 
 verify_extraction() {
   local _d _to _own
-  _d="$1"; _to="$2"
-  if [ ! -x "${_to}/usr/bin/phoc" ]; then
-    err "${_d} rootfs is incomplete after extraction (phoc missing)."
-    return 1
-  fi
+  _d="$(normalize_distro "$1")"; _to="$2"
+  case "$_d" in
+    ubuntu-touch)
+      if [ ! -x "${_to}/usr/bin/lomiri" ] || [ ! -x "${_to}/usr/sbin/lomiri-system-compositor" ]; then
+        err "ubuntu-touch rootfs is incomplete after extraction (Lomiri missing)."
+        return 1
+      fi
+      ;;
+    *)
+      if [ ! -x "${_to}/usr/bin/phoc" ]; then
+        err "${_d} rootfs is incomplete after extraction (phoc missing)."
+        return 1
+      fi
+      ;;
+  esac
   if [ "$_d" = "nura" ]; then
     if [ ! -u "${_to}/usr/bin/su" ]; then
       err "Nura /usr/bin/su lost its setuid bit during extraction; the desktop user cannot be started."
@@ -1528,7 +1886,7 @@ verify_extraction() {
       err "Nura /usr/bin/su is owned by uid ${_own}, expected root. Extraction did not preserve ownership."
       return 1
     fi
-  else
+  elif [ "$_d" = "prismos" ]; then
     _own="$(stat -c %u "${_to}/etc/passwd" 2>/dev/null || echo ?)"
     if [ "$_own" != "1000" ] && [ "$_own" != "0" ]; then
       warn "PrismOS /etc/passwd owner is uid ${_own} (archive owner is 1000)."
@@ -1597,6 +1955,14 @@ safe_rm_rootfs() {
   rm -rf "$_rootfs"
 }
 
+unmount_all_guests() {
+  local _d _rc=0
+  for _d in $KNOWN_DISTROS; do
+    unmount_guest "${ROOTFS_DIR}/${_d}" || _rc=1
+  done
+  return $_rc
+}
+
 sync_log_to_sdcard() {
   local _log_path _seen _d _parent _real _z
   _log_path="$1"
@@ -1622,7 +1988,7 @@ sync_log_to_sdcard() {
 
 append_guest_daemon_log() {
   local _rf
-  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos" "${ROOTFS_DIR}/ubuntu-touch" "${ROOTFS_DIR}/debian"; do
     [ -d "$_rf" ] || continue
     echo ""
     echo "--- GUEST DAEMONS LOG (${_rf}/tmp/oneui-daemons.log) ---"
@@ -1874,7 +2240,7 @@ stop_guest_daemons() {
   # udev workers can outlive a dead udevd, so both TERM and KILL passes also
   # match udev-worker when /proc/<pid>/root cannot be read.
   local _rf _pid _p _root _pf _cmd _sig
-  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos" "${ROOTFS_DIR}/ubuntu-touch" "${ROOTFS_DIR}/debian"; do
     # systemd-udevd pid files, in case an older run left a daemonized udevd.
     for _pf in "${_rf}/run/udev/udevd.pid" "${_rf}/run/udevd.pid" "${_rf}/run/systemd/udevd.pid"; do
       if [ -f "$_pf" ]; then
@@ -1968,6 +2334,60 @@ unblock_wifi_rfkill() {
   done
 }
 
+list_mobile_ifaces() {
+  local _n _name
+  for _n in /sys/class/net/*; do
+    [ -d "$_n" ] || continue
+    _name="$(basename "$_n")"
+    case "$_name" in
+      rmnet*|ccmni*|wwan*|pdp*|seth_lte*|v4-rmnet*|rmnet_data*|usb*)
+        printf '%s\n' "$_name"
+        ;;
+    esac
+  done
+}
+
+bypass_netd_unreachable_rule() {
+  # After Zygone takeover, netd can leave "32000: from all unreachable"
+  # in front of the main table. A guest cannot send packets until a
+  # higher-priority lookup of main is added. Documented by Zygone.
+  if command -v ip >/dev/null 2>&1; then
+    ip rule del pref "$NETD_BYPASS_PREF" >/dev/null 2>&1 || true
+    if ip rule add pref "$NETD_BYPASS_PREF" lookup main >/dev/null 2>&1; then
+      echo "[NET] Added ip rule pref ${NETD_BYPASS_PREF} lookup main to bypass netd unreachable."
+      echo 1 > "${STATE_DIR}/netd-bypass" 2>/dev/null || true
+    else
+      echo "[NET] Could not add the netd bypass rule; guest networking may fail."
+    fi
+  fi
+}
+
+restore_android_net_rules() {
+  if [ -f "${STATE_DIR}/netd-bypass" ]; then
+    ip rule del pref "$NETD_BYPASS_PREF" >/dev/null 2>&1 || true
+    rm -f "${STATE_DIR}/netd-bypass"
+    echo "[RESTORE] Removed guest netd bypass rule."
+  fi
+}
+
+prepare_mobile_for_guest() {
+  # Keep cellular interfaces that Android already brought up. Do not flush
+  # their addresses: the PDP context may still be alive after the UI stops.
+  local _if _dns1 _dns2
+  echo "[MODEM] Cellular interfaces: $(list_mobile_ifaces | tr '\n' ' ')"
+  for _if in $(list_mobile_ifaces); do
+    ip link set "$_if" up 2>/dev/null || true
+    echo "[MODEM] ${_if} operstate=$(cat /sys/class/net/${_if}/operstate 2>/dev/null || echo unknown) addr=$(ip -o addr show dev "$_if" 2>/dev/null | awk '{print $4}' | tr '\n' ' ')"
+  done
+  _dns1="$(prop net.dns1)"
+  _dns2="$(prop net.dns2)"
+  if [ -n "$_dns1" ]; then
+    echo "[MODEM] Android DNS before switch: ${_dns1} ${_dns2}"
+    printf '%s\n' "$_dns1" > "${STATE_DIR}/android-dns1" 2>/dev/null || true
+    [ -n "$_dns2" ] && printf '%s\n' "$_dns2" > "${STATE_DIR}/android-dns2" 2>/dev/null || true
+  fi
+}
+
 prepare_wifi_for_guest() {
   # Zygone takeover sets the Wi-Fi interface down and flushes its address.
   # Android may also leave the chip soft-blocked. Bring the interface back
@@ -1975,6 +2395,8 @@ prepare_wifi_for_guest() {
   local _wifi _i _n
   stop wpa_supplicant 2>/dev/null || true
   stop vendor.wpa_supplicant 2>/dev/null || true
+  bypass_netd_unreachable_rule
+  prepare_mobile_for_guest
   unblock_wifi_rfkill
   if command -v rfkill >/dev/null 2>&1; then
     rfkill unblock wifi 2>/dev/null || rfkill unblock wlan 2>/dev/null || true
@@ -2021,6 +2443,7 @@ restore_android_wifi() {
     cmd wifi set-wifi-enabled enabled 2>/dev/null || true
   fi
   echo "[RESTORE] Android Wi-Fi restore requested for ${_wifi}"
+  restore_android_net_rules
 }
 
 watch_android_return() {
@@ -2076,14 +2499,14 @@ kill_guest_desktops() {
       *oneui-switcher*) continue ;;
     esac
     case "$_cmd" in
-      /usr/bin/phoc|/usr/bin/phoc\ *|*/usr/bin/phoc|*/usr/bin/phoc\ *|/usr/libexec/phosh|/usr/libexec/phosh\ *|*/usr/libexec/phosh|*/usr/libexec/phosh\ *|phoc|phoc\ *|phosh|phosh\ *)
+      /usr/bin/phoc|/usr/bin/phoc\ *|*/usr/bin/phoc|*/usr/bin/phoc\ *|/usr/libexec/phosh|/usr/libexec/phosh\ *|*/usr/libexec/phosh|*/usr/libexec/phosh\ *|phoc|phoc\ *|phosh|phosh\ *|/usr/bin/lomiri|/usr/bin/lomiri\ *|*/usr/bin/lomiri|*/usr/bin/lomiri\ *|/usr/sbin/lomiri-system-compositor|/usr/sbin/lomiri-system-compositor\ *|*/lomiri-system-compositor|*/lomiri-system-compositor\ *|lomiri|lomiri\ *)
         kill "-${_sig}" "$_pid" 2>/dev/null || true
         continue
         ;;
     esac
     _exe="$(readlink "${_p}/exe" 2>/dev/null || true)"
     case "$_exe" in
-      */phoc|*/phosh)
+      */phoc|*/phosh|*/lomiri|*/lomiri-system-compositor)
         kill "-${_sig}" "$_pid" 2>/dev/null || true
         ;;
     esac
@@ -2092,7 +2515,7 @@ kill_guest_desktops() {
 
 restore_ip_forward() {
   local _rf _prev
-  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos"; do
+  for _rf in "${ROOTFS_DIR}/nura" "${ROOTFS_DIR}/prismos" "${ROOTFS_DIR}/ubuntu-touch" "${ROOTFS_DIR}/debian"; do
     if [ -f "${_rf}/run/oneui-ip_forward.prev" ]; then
       _prev="$(cat "${_rf}/run/oneui-ip_forward.prev" 2>/dev/null || true)"
       case "$_prev" in
@@ -2130,8 +2553,8 @@ restore_oneui() {
   sleep 1
   kill_guest_desktops KILL
 
-  unmount_guest "${ROOTFS_DIR}/nura" || echo "[RESTORE] WARNING: nura mounts remain"
-  unmount_guest "${ROOTFS_DIR}/prismos" || echo "[RESTORE] WARNING: prismos mounts remain"
+  unmount_all_guests || echo "[RESTORE] WARNING: guest mounts remain"
+  restore_android_net_rules
 
   # Bound zygone stop so a lingering daemon never hangs restore for 200 s.
   if [ -x "$ZYGONE_BIN" ]; then
@@ -2409,23 +2832,34 @@ prepare_guest_dbus() {
   fi
 }
 
+guest_has_bin() {
+  local _rf _b
+  _rf="$1"; _b="$2"
+  [ -x "${_rf}/usr/sbin/${_b}" ] || [ -x "${_rf}/usr/bin/${_b}" ] \
+    || [ -x "${_rf}/usr/libexec/${_b}" ] || [ -x "${_rf}/usr/lib/bluetooth/${_b}" ] \
+    || [ -x "${_rf}/usr/libexec/bluetooth/${_b}" ]
+}
+
 ensure_guest_packages() {
   # Install missing core hardware/network daemons while Android networking is
   # still up (before Zygone takeover). Non-fatal if offline.
+  # A previous stamp is ignored when NetworkManager or wpa_supplicant is still
+  # missing, which is what left the Phosh Wi-Fi menu unable to prompt or join.
   local _rf="$1" _distro="$2" _stamp _need=0 _b _to
-  _stamp="${_rf}/var/lib/oneui-switcher-pkgs-0.2.0"
-  [ -f "$_stamp" ] && return 0
-  if [ "$_distro" = "prismos" ] && [ -x "${_rf}/usr/bin/apt-get" ]; then
+  _distro="$(normalize_distro "$_distro")"
+  _stamp="${_rf}/var/lib/oneui-switcher-pkgs-0.4.0"
+  if [ -f "$_stamp" ] && guest_has_bin "$_rf" NetworkManager && guest_has_bin "$_rf" wpa_supplicant; then
+    return 0
+  fi
+  if { [ "$_distro" = "prismos" ] || [ "$_distro" = "debian" ]; } && [ -x "${_rf}/usr/bin/apt-get" ]; then
     for _b in NetworkManager wpa_supplicant bluetoothd ModemManager geoclue iio-sensor-proxy; do
-      if [ ! -x "${_rf}/usr/sbin/${_b}" ] && [ ! -x "${_rf}/usr/bin/${_b}" ] \
-         && [ ! -x "${_rf}/usr/libexec/${_b}" ] && [ ! -x "${_rf}/usr/lib/bluetooth/${_b}" ] \
-         && [ ! -x "${_rf}/usr/libexec/bluetooth/${_b}" ]; then
+      if ! guest_has_bin "$_rf" "$_b"; then
         _need=1
         break
       fi
     done
     if [ "$_need" -eq 1 ]; then
-      echo "[PKGS] Installing missing PrismOS daemons while Android network is up..."
+      echo "[PKGS] Installing missing ${_distro} daemons while Android network is up..."
       if [ ! -s "${_rf}/etc/resolv.conf" ]; then
         printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${_rf}/etc/resolv.conf"
       fi
@@ -2436,9 +2870,9 @@ ensure_guest_packages() {
           /bin/sh -c 'apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1 update -qq && apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1 install -y --no-install-recommends network-manager wpasupplicant dnsmasq-base modemmanager bluez upower geoclue-2.0 iio-sensor-proxy dconf-service dconf-cli libnotify-bin rfkill' 2>&1; then
         mkdir -p "${_rf}/var/lib"
         touch "$_stamp"
-        echo "[PKGS] PrismOS daemon packages installed."
+        echo "[PKGS] ${_distro} daemon packages installed."
       else
-        echo "[PKGS] WARNING: Could not install PrismOS packages (offline, apt error, or timed out after 600 s); continuing."
+        echo "[PKGS] WARNING: Could not install ${_distro} packages (offline, apt error, or timed out after 600 s); continuing."
       fi
     else
       mkdir -p "${_rf}/var/lib"
@@ -2446,7 +2880,11 @@ ensure_guest_packages() {
     fi
   else
     mkdir -p "${_rf}/var/lib"
-    touch "$_stamp"
+    if guest_has_bin "$_rf" NetworkManager; then
+      touch "$_stamp"
+    else
+      echo "[PKGS] NetworkManager is missing in ${_distro}; Wi-Fi join and password prompts will fail."
+    fi
   fi
 }
 
@@ -2459,12 +2897,17 @@ configure_guest_services() {
 [main]
 dhcp=internal
 dns=default
+plugins=keyfile
 
 [device]
 wifi.scan-rand-mac-address=no
+wifi.backend=wpa_supplicant
 
 [keyfile]
 unmanaged-devices=none
+
+[connection]
+wifi.cloned-mac-address=preserve
 EOF
 
   if [ -f "${_rf}/etc/geoclue/geoclue.conf" ]; then
@@ -2648,6 +3091,19 @@ for _mm in /usr/sbin/ModemManager /usr/bin/ModemManager; do
   fi
 done
 
+# Ubuntu Touch uses ofono + the binder RIL plugin. Phosh guests use
+# ModemManager. Start whichever the image actually ships.
+for _of in /usr/sbin/ofonod /usr/bin/ofonod; do
+  if [ -x "$_of" ]; then
+    start_bg ofonod "$_of" -n
+    break
+  fi
+done
+if command -v nmcli >/dev/null 2>&1; then
+  nmcli radio wwan on >> "$LOG" 2>&1 || true
+  nmcli connection up id "mobile" >> "$LOG" 2>&1 || true
+fi
+
 for _bt in /usr/lib/bluetooth/bluetoothd /usr/libexec/bluetooth/bluetoothd /usr/sbin/bluetoothd; do
   if [ -x "$_bt" ]; then
     start_bg bluetoothd "$_bt" -n
@@ -2711,13 +3167,13 @@ watch_voldown_escape() {
   local _nodes _held _now _line _ge _elog _gpid
   _nodes="$(list_voldown_nodes)"
   if [ -z "$_nodes" ]; then
-    echo "[WATCH] Volume Down key was not found on /dev/input. Use back-to-oneui, reboot, or oneui-switcher back."
+    echo "[WATCH] Volume Down key was not found on /dev/input. Use back-to-android, reboot, or oneui-switcher back."
     return 0
   fi
   echo "[WATCH] Volume Down nodes: $(printf '%s' "$_nodes" | tr '\n' ' ')"
   _ge="${HOST_GETEVENT:-}"
   if [ -z "$_ge" ]; then
-    echo "[WATCH] getevent is missing; Volume Down backup watcher cannot read keys. Zygone, back-to-oneui, and reboot still restore Android."
+    echo "[WATCH] getevent is missing; Volume Down backup watcher cannot read keys. Zygone, back-to-android, and reboot still restore Android."
     return 0
   fi
   _held=0
@@ -2764,8 +3220,7 @@ daemon_cleanup() {
       restore_oneui
     else
       echo "[RESTORE] The Android UI was not stopped; unmounting guest only."
-      unmount_guest "${ROOTFS_DIR}/nura" || true
-      unmount_guest "${ROOTFS_DIR}/prismos" || true
+      unmount_all_guests || true
       rm -f "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
     fi
   fi
@@ -2786,11 +3241,12 @@ daemon_switch() {
   escape_app_cgroup
   echo "$$" > "${STATE_DIR}/daemon.pid" 2>/dev/null || true
 
-  case "$_distro" in
-    nura)    _guser="$NURA_USER" ;;
-    prismos) _guser="$PRISM_USER" ;;
-    *)       echo "[ERR] Unknown distro: $_distro"; exit 1 ;;
-  esac
+  _distro="$(normalize_distro "$_distro")"
+  _guser="$(distro_user "$_distro")"
+  if [ -z "$_guser" ]; then
+    echo "[ERR] Unknown distro: $_distro"
+    exit 1
+  fi
 
   # Enter a private mount namespace before mounting anything, and before
   # writing diagnostics so the log is not written twice.
@@ -2817,10 +3273,10 @@ daemon_switch() {
     echo "[DETECT] No DRM/framebuffer nodes were listed. Zygone remains the display path; switch continues only if zygone check passed."
   fi
   if [ -z "$(list_touch_nodes)" ]; then
-    echo "[DETECT] No touchscreen node was identified. The guest may show without touch; Volume Down / back-to-oneui / reboot still restore Android."
+    echo "[DETECT] No touchscreen node was identified. The guest may show without touch; Volume Down / back-to-android / reboot still restore Android."
   fi
   if [ -z "$(list_voldown_nodes)" ]; then
-    echo "[DETECT] Volume Down was not found on /dev/input. Keep back-to-oneui and reboot as restore paths."
+    echo "[DETECT] Volume Down was not found on /dev/input. Keep back-to-android and reboot as restore paths."
   fi
 
   if [ "$_display" != "zygone" ]; then
@@ -2943,7 +3399,36 @@ exec /usr/libexec/phosh --unlocked
 EOF
   chmod 755 "${_rootfs}/tmp/oneui-phosh-session.sh"
 
-  cat > "${_rootfs}/tmp/oneui-guest-launch.sh" <<EOF
+  if [ "$(distro_session "$_distro")" = "lomiri" ]; then
+    cat > "${_rootfs}/tmp/oneui-guest-launch.sh" <<EOF
+#!/bin/sh
+export PATH=${GUEST_PATH}
+export HOME=${_ghome}
+export USER=${_guser}
+export LOGNAME=${_guser}
+export XDG_RUNTIME_DIR=/run/user/${_guid}
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Lomiri
+export XDG_SESSION_DESKTOP=lomiri
+export WAYLAND_DISPLAY=/run/zygone/wayland-0
+export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+export GDK_BACKEND=wayland
+export MIR_SERVER_WAYLAND_HOST=/run/zygone/wayland-0
+export MIR_SERVER_CONSOLE_PROVIDER=none
+unset LD_LIBRARY_PATH LD_PRELOAD
+# Real Ubuntu Touch Lomiri on nested Mir, hosted by the Zygone Wayland socket.
+if [ -x /usr/sbin/lomiri-system-compositor ]; then
+  /usr/sbin/lomiri-system-compositor --wayland-host /run/zygone/wayland-0 --console-provider=none >/tmp/oneui-lomiri-comp.log 2>&1 &
+  sleep 2
+fi
+if [ -x /usr/libexec/lomiri-indicator-network/lomiri-indicator-network-secret-agent ]; then
+  /usr/libexec/lomiri-indicator-network/lomiri-indicator-network-secret-agent >/tmp/oneui-lomiri-nm-agent.log 2>&1 &
+fi
+exec /usr/bin/dbus-run-session -- /usr/bin/lomiri
+EOF
+  else
+    cat > "${_rootfs}/tmp/oneui-guest-launch.sh" <<EOF
 #!/bin/sh
 export PATH=${GUEST_PATH}
 export HOME=${_ghome}
@@ -2970,9 +3455,10 @@ if [ -f /etc/phosh/oneui-phoc.ini ]; then
 fi
 exec /usr/bin/dbus-run-session -- /usr/bin/phoc -S -E /tmp/oneui-phosh-session.sh
 EOF
+  fi
   chmod 755 "${_rootfs}/tmp/oneui-guest-launch.sh"
 
-  echo "[GUEST] Launching real Phosh desktop for ${_distro} as user '${_guser}' (UID ${_guid}) via ${_runtime}..."
+  echo "[GUEST] Launching real $(distro_session "$_distro") desktop for ${_distro} as user '${_guser}' (UID ${_guid}) via ${_runtime}..."
   sync_log_to_sdcard "$_log_file"
 
   ( trap - EXIT; watch_android_return "$_rootfs" ) &
@@ -2990,9 +3476,15 @@ EOF
 
   # Guest gets a Linux PATH and HOME. Start system daemons, then launch Phosh.
   # shellcheck disable=SC2016
-  chroot "$_rootfs" /usr/bin/env -i \
-    PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
-    /bin/sh -c '/tmp/oneui-start-daemons.sh; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+  if [ "$(distro_session "$_distro")" = "lomiri" ]; then
+    chroot "$_rootfs" /usr/bin/env -i \
+      PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
+      /bin/sh -c '/tmp/oneui-start-daemons.sh; if [ -x /usr/sbin/lomiri-system-compositor ]; then MIR_SERVER_WAYLAND_HOST=/run/zygone/wayland-0 WAYLAND_DISPLAY=/run/zygone/wayland-0 /usr/sbin/lomiri-system-compositor --wayland-host /run/zygone/wayland-0 --console-provider=none >/tmp/oneui-lomiri-comp.log 2>&1 & sleep 2; fi; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+  else
+    chroot "$_rootfs" /usr/bin/env -i \
+      PATH="$GUEST_PATH" HOME=/root USER=root LOGNAME=root TERM=linux \
+      /bin/sh -c '/tmp/oneui-start-daemons.sh; exec /usr/bin/su - "$1" -c /tmp/oneui-guest-launch.sh' sh "$_guser" 2>&1
+  fi
   _rc=$?
 
   echo "[GUEST] Phosh session exited with code ${_rc} at $(date -Iseconds 2>/dev/null || date)"
@@ -3002,18 +3494,17 @@ EOF
   daemon_cleanup
 }
 cmd_switch() {
-  local _distro _display _oldpid _ts _log_file _log_out
-  _distro="${1:-}"
-  case "$_distro" in
-    nura|prismos) ;;
-    *)
-      err "Usage: oneui-switcher switch <nura|prismos>"
-      return 1
-      ;;
-  esac
+  local _raw _distro _display _oldpid _ts _log_file _log_out
+  _raw="${1:-}"
+  note_postmarketos_alias "$_raw"
+  _distro="$(normalize_distro "$_raw")"
+  if ! is_known_distro "$_distro"; then
+    err "Usage: oneui-switcher switch <nura|prismos|ubuntu-touch|debian|postmarketos>"
+    return 1
+  fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] Would detach switcher daemon, log diagnostics, shut down the Android UI via Zygone takeover, and launch real ${_distro} Phosh GUI."
+    info "[DRY-RUN] Would detach switcher daemon, log diagnostics, shut down the Android UI via Zygone takeover, and launch real ${_distro} $(distro_session "$_distro") GUI."
     return 0
   fi
 
@@ -3052,8 +3543,7 @@ cmd_switch() {
         sleep 1
         kill_guest_desktops KILL
         kill -KILL "$_oldpid" 2>/dev/null || true
-        unmount_guest "${ROOTFS_DIR}/nura" 2>/dev/null || true
-        unmount_guest "${ROOTFS_DIR}/prismos" 2>/dev/null || true
+        unmount_all_guests 2>/dev/null || true
         rm -f "${STATE_DIR}/daemon.pid" "${STATE_DIR}/active" "${STATE_DIR}/return-requested"
       else
         err "A switch is already running (pid ${_oldpid}). Return to the Android UI first."
@@ -3073,7 +3563,8 @@ cmd_switch() {
   info "The Android UI (${HOST_SKIN}) will shut down in ~2 seconds. Your terminal will close — this is expected."
   info "Return to Android anytime:"
   info "  - Hold Volume Down for 5 seconds"
-  info "  - OR run 'back-to-oneui' inside the guest terminal"
+  info "  - OR tap Back to Android in the guest app list"
+  info "  - OR run 'back-to-android' inside the guest terminal"
   info "  - OR reboot the phone (always boots back to Android)"
   info "Diagnostic log will be saved to: ${MEDIA_LOG_DIR}/switch-${_distro}-${_ts}.log"
   sleep 2
@@ -3096,7 +3587,7 @@ cmd_switch() {
 cmd_back() {
   local _dpid _w
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] Would stop guest Phosh, unmount guest rootfs, stop Zygone takeover, and restore the Android UI."
+    info "[DRY-RUN] Would stop the guest desktop, unmount guest rootfs, stop Zygone takeover, and restore the Android UI."
     return 0
   fi
   touch "${STATE_DIR}/return-requested" 2>/dev/null || true
@@ -3114,16 +3605,24 @@ cmd_back() {
   ok "Android UI restore triggered."
 }
 
+distro_status_line() {
+  local _d _st
+  _d="$1"
+  _st="Not installed"
+  is_distro_installed "$_d" && _st="Installed ($(du -sh "${ROOTFS_DIR}/${_d}" 2>/dev/null | awk '{print $1}'))"
+  printf '%s\n' "$_st"
+}
+
 cmd_status() {
-  local _arch _kern _rt _disp _nura_st _prism_st _active _devs _dev
+  local _arch _kern _rt _disp _nura_st _prism_st _ut_st _deb_st _active _devs _dev
   _arch="$(uname -m 2>/dev/null || echo unknown)"
   _kern="$(uname -r 2>/dev/null || echo unknown)"
   _rt="$(detect_runtime)"
   _disp="$(detect_display_backend)"
-  _nura_st="Not installed"
-  _prism_st="Not installed"
-  is_distro_installed nura && _nura_st="Installed ($(du -sh "${ROOTFS_DIR}/nura" 2>/dev/null | awk '{print $1}'))"
-  is_distro_installed prismos && _prism_st="Installed ($(du -sh "${ROOTFS_DIR}/prismos" 2>/dev/null | awk '{print $1}'))"
+  _nura_st="$(distro_status_line nura)"
+  _prism_st="$(distro_status_line prismos)"
+  _ut_st="$(distro_status_line ubuntu-touch)"
+  _deb_st="$(distro_status_line debian)"
   detect_host
   _active="Android UI (host)"
   if [ -f "${STATE_DIR}/active" ]; then
@@ -3145,6 +3644,8 @@ cmd_status() {
   printf '  Display Path : %s\n' "$_disp"
   printf '  Nura 26.12   : %s\n' "$_nura_st"
   printf '  PrismOS 0.4.2: %s\n' "$_prism_st"
+  printf '  Ubuntu Touch : %s\n' "$_ut_st"
+  printf '  Debian 13    : %s\n' "$_deb_st"
   printf '  Logs (data)  : %s\n' "$DATA_LOG_DIR"
   printf '  Logs (shared): %s\n' "$MEDIA_LOG_DIR"
   printf '  Display Devs : %s\n' "$(list_display_nodes)"
@@ -3281,10 +3782,16 @@ cmd_logs() {
 }
 
 cmd_remove() {
-  local _target
-  _target="${1:-}"
+  local _raw _target _d
+  _raw="${1:-}"
+  if [ "$_raw" = "all" ]; then
+    _target="all"
+  else
+    note_postmarketos_alias "$_raw"
+    _target="$(normalize_distro "$_raw")"
+  fi
   case "$_target" in
-    nura|prismos)
+    nura|prismos|ubuntu-touch|debian)
       if [ "$DRY_RUN" -eq 1 ]; then
         info "[DRY-RUN] Would remove ${ROOTFS_DIR}/${_target}"
         return 0
@@ -3299,83 +3806,99 @@ cmd_remove() {
         info "[DRY-RUN] Would remove all distros, Zygone, and switcher files."
         return 0
       fi
-      if ! safe_rm_rootfs "${ROOTFS_DIR}/nura" || ! safe_rm_rootfs "${ROOTFS_DIR}/prismos"; then
-        err "Uninstall stopped because a guest filesystem is still mounted."
-        return 1
-      fi
+      for _d in $KNOWN_DISTROS; do
+        if ! safe_rm_rootfs "${ROOTFS_DIR}/${_d}"; then
+          err "Uninstall stopped because a guest filesystem is still mounted."
+          return 1
+        fi
+      done
       if [ -x "$ZYGONE_BIN" ]; then "$ZYGONE_BIN" stop 2>/dev/null || true; fi
       rm -rf "$BASE_DIR" "$ZYGONE_DIR" /data/local/bin/oneui-switcher "${TERMUX_BIN}/oneui-switcher"
       ok "Uninstalled One UI Linux Switcher and all guest rootfses. Android system partitions were never modified."
       ;;
     *)
-      err "Usage: oneui-switcher remove <nura|prismos|all>"
+      err "Usage: oneui-switcher remove <nura|prismos|ubuntu-touch|debian|postmarketos|all>"
       return 1
       ;;
   esac
 }
 
+menu_badge() {
+  if is_distro_installed "$1"; then
+    printf '%sINSTALLED%s' "$C_GREEN" "$C_RESET"
+  else
+    printf '%sNOT INSTALLED%s' "$C_RED" "$C_RESET"
+  fi
+}
+
 draw_cui() {
-  local _arch _kern _rt _disp _model _nura_badge _prism_badge _log_cnt _log_sz _choice
+  local _arch _kern _rt _disp _model _log_cnt _log_sz _choice
   while true; do
     detect_host
+    migrate_installed_guests
     _arch="$(uname -m 2>/dev/null || echo unknown)"
     _kern="$(uname -r 2>/dev/null || echo unknown)"
     _rt="$(detect_runtime)"
     _disp="$(detect_display_backend)"
     _model="$(prop ro.product.model)"
     [ -n "$_model" ] || _model="$(hostname 2>/dev/null || echo Device)"
-    _nura_badge="${C_RED}NOT INSTALLED${C_RESET}"
-    _prism_badge="${C_RED}NOT INSTALLED${C_RESET}"
-    is_distro_installed nura && _nura_badge="${C_GREEN}INSTALLED${C_RESET}"
-    is_distro_installed prismos && _prism_badge="${C_GREEN}INSTALLED${C_RESET}"
     _log_cnt="$(get_logs_count)"
     _log_sz="$(format_bytes "$(get_logs_bytes)")"
 
     printf '%s' "$C_CLEAR"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s|%s  %sONE UI -> LINUX SWITCHER  v%s  experimental%s          %s|%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$VERSION" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '%s|%s  %sANDROID -> LINUX SWITCHER  v%s  experimental%s         %s|%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$VERSION" "$C_RESET" "$C_CYAN" "$C_RESET"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
     printf '  Device  : %s (%s, kernel %s)\n' "$_model" "$_arch" "$_kern"
     printf '  Runtime : %s   |   Display: %s\n' "$_rt" "$_disp"
-    printf '  Nura    : %s   |   PrismOS: %s\n' "$_nura_badge" "$_prism_badge"
+    printf '  Nura    : %s   |   PrismOS: %s\n' "$(menu_badge nura)" "$(menu_badge prismos)"
+    printf '  Ubuntu  : %s   |   Debian : %s\n' "$(menu_badge ubuntu-touch)" "$(menu_badge debian)"
     printf '  Logs    : %s file(s), %s (in %s)\n' "$_log_cnt" "$_log_sz" "$MEDIA_LOG_DIR"
     printf '  Root    : %s   |   Skin: %s\n' "${HOST_ROOT_MANAGER:-unknown}" "${HOST_SKIN:-unknown}"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-    printf '  %s1)%s Install Nura v26.12         (Alpine/systemd + Phosh, 816 MB)\n' "$C_BOLD" "$C_RESET"
+    printf '  %s1)%s Install Nura v26.12         (postmarketOS + Phosh, 816 MB)\n' "$C_BOLD" "$C_RESET"
     printf '  %s2)%s Install PrismOS 0.4.2       (Debian 13 + Phosh, 279 MB)\n' "$C_BOLD" "$C_RESET"
-    printf '  %s3)%s Switch to Nura v26.12       (Shuts down Android UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
-    printf '  %s4)%s Switch to PrismOS 0.4.2     (Shuts down Android UI -> Real GUI)\n' "$C_GREEN" "$C_RESET"
-    printf '  %s5)%s Return to Android           (back)\n' "$C_YELLOW" "$C_RESET"
-    printf '  %s6)%s System Status & Checks      (status)\n' "$C_BOLD" "$C_RESET"
-    printf '  %s7)%s View Switcher Logs          (logs)\n' "$C_BOLD" "$C_RESET"
-    printf '  %s8)%s Clear Switcher Logs         (clear-logs, frees storage)\n' "$C_BOLD" "$C_RESET"
-    printf '  %s9)%s Remove Distro / Uninstall   (remove)\n' "$C_RED" "$C_RESET"
+    printf '  %s3)%s Install Ubuntu Touch 24.04  (Lomiri, 605 MB)\n' "$C_BOLD" "$C_RESET"
+    printf '  %s4)%s Install Debian 13           (Phosh via apt, 48 MB + packages)\n' "$C_BOLD" "$C_RESET"
+    printf '  %s5)%s Switch to Nura v26.12       (Shuts down Android UI -> Phosh)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s6)%s Switch to PrismOS 0.4.2     (Shuts down Android UI -> Phosh)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s7)%s Switch to Ubuntu Touch      (Shuts down Android UI -> Lomiri)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s8)%s Switch to Debian 13         (Shuts down Android UI -> Phosh)\n' "$C_GREEN" "$C_RESET"
+    printf '  %s9)%s Back to Android             (back)\n' "$C_YELLOW" "$C_RESET"
+    printf '  %ss)%s System Status & Checks      (status)\n' "$C_BOLD" "$C_RESET"
+    printf '  %sl)%s View Switcher Logs          (logs)\n' "$C_BOLD" "$C_RESET"
+    printf '  %sc)%s Clear Switcher Logs         (clear-logs, frees storage)\n' "$C_BOLD" "$C_RESET"
+    printf '  %sr)%s Remove Distro / Uninstall   (remove)\n' "$C_RED" "$C_RESET"
     printf '  %s0)%s Exit\n' "$C_DIM" "$C_RESET"
     printf '%s+------------------------------------------------------------+%s\n' "$C_CYAN" "$C_RESET"
-    printf '  %sReturn keys:%s Vol-Down 5s | back-to-oneui\n\n' "$C_DIM" "$C_RESET"
+    printf '  %sReturn keys:%s Vol-Down 5s | back-to-android | Back to Android\n\n' "$C_DIM" "$C_RESET"
 
-    read_tty "Select an option [0-9]: " || break
+    read_tty "Select an option: " || break
     _choice="$TTY_REPLY"
     printf '\n'
     case "$_choice" in
       1) install_distro nura; pause_tty ;;
       2) install_distro prismos; pause_tty ;;
-      3) cmd_switch nura; pause_tty ;;
-      4) cmd_switch prismos; pause_tty ;;
-      5) cmd_back; pause_tty ;;
-      6) cmd_status; pause_tty ;;
-      7)
+      3) install_distro ubuntu-touch; pause_tty ;;
+      4) install_distro debian; pause_tty ;;
+      5) cmd_switch nura; pause_tty ;;
+      6) cmd_switch prismos; pause_tty ;;
+      7) cmd_switch ubuntu-touch; pause_tty ;;
+      8) cmd_switch debian; pause_tty ;;
+      9) cmd_back; pause_tty ;;
+      s|S) cmd_status; pause_tty ;;
+      l|L)
         cmd_logs list
         printf '\n'
         read_tty "View latest log in full? [y/N]: " || true
         case "$TTY_REPLY" in y|Y) cmd_logs latest ;; esac
         pause_tty
         ;;
-      8) cmd_clear_logs; pause_tty ;;
-      9)
-        read_tty "Remove what? (nura / prismos / all / cancel): " || true
+      c|C) cmd_clear_logs; pause_tty ;;
+      r|R)
+        read_tty "Remove what? (nura / prismos / ubuntu-touch / debian / all / cancel): " || true
         case "$TTY_REPLY" in
-          nura|prismos|all) cmd_remove "$TTY_REPLY" ;;
+          nura|prismos|ubuntu-touch|debian|postmarketos|all) cmd_remove "$TTY_REPLY" ;;
           *) info "Cancelled." ;;
         esac
         pause_tty
@@ -3394,18 +3917,19 @@ draw_cui() {
 
 show_help() {
   cat <<EOF
-One UI Linux Switcher v${VERSION} experimental — Switch rooted Android between the stock UI, Nura 26.12, and PrismOS 0.4.2
+One UI Linux Switcher v${VERSION} experimental — Switch rooted Android between the stock UI, Nura 26.12, PrismOS 0.4.2, Ubuntu Touch 24.04, and Debian 13
 Root is required. This tool never flashes the phone.
+postmarketOS is the Nura guest: install/switch nura or postmarketos.
 
 Usage:
   oneui-switcher                       Launch interactive full-screen CUI menu
-  oneui-switcher install [nura|prismos|runtime|all]
-  oneui-switcher switch <nura|prismos> Shut down the Android UI and launch real Phosh GUI
+  oneui-switcher install [nura|prismos|ubuntu-touch|debian|postmarketos|runtime|all]
+  oneui-switcher switch <nura|prismos|ubuntu-touch|debian|postmarketos>
   oneui-switcher back                  Stop guest and restore the Android UI
   oneui-switcher status                Show device, runtime, display, and distro status
   oneui-switcher logs [list|latest|clear]
   oneui-switcher clear-logs [-y]       Delete switcher logs (asks confirmation first)
-  oneui-switcher remove <nura|prismos|all>
+  oneui-switcher remove <nura|prismos|ubuntu-touch|debian|postmarketos|all>
   oneui-switcher help
 
 Flags:
