@@ -30,9 +30,9 @@ PrismOS is a cross-platform privacy and app-compatibility project built on real 
 ### iPhone / iPad (iOS / iPadOS)
 - Download `PrismOS-AdBlock.mobileconfig` from [v0.2.0](https://github.com/rawanaljarazi-create/PrismOS/releases/tag/prismos-v0.2.0) for system-wide encrypted DNS ad blocking. The `ios-app/` directory is jointly maintained with **iOS & App Studio** (see `feat/ios-jit-app`).
 
-## One UI Linux Switcher (0.3.0 experimental)
+## One UI Linux Switcher (0.4.0 experimental)
 
-**Experimental.** Rooted Android phones can switch between the stock Android UI and a Linux Phosh session (Nura 26.12 or PrismOS 0.4.2) without flashing. **Root is required.** **Landscape mode in Phosh will never be fixed.**
+**Experimental.** Rooted Android phones can switch between the stock Android UI and a Linux session (Nura 26.12 / postmarketOS Phosh, PrismOS 0.4.2 Phosh, Ubuntu Touch 24.04 Lomiri, or Debian 13 Phosh) without flashing. **Root is required.** **Landscape mode in Phosh will never be fixed.**
 
 Full documentation: [`tools/oneui-switcher/README.md`](tools/oneui-switcher/README.md).
 
